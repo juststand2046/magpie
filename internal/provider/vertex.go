@@ -340,6 +340,8 @@ func vertexTest(q Provider, model string) (string, string) {
 		think = `"thinkingConfig":{"thinkingBudget":128},`
 	case strings.HasPrefix(m, "gemini-2.5"):
 		think = `"thinkingConfig":{"thinkingBudget":0},`
+	case strings.HasPrefix(m, "gemini-helium"):
+		// Gemini 4 Helium takes thinkingLevel, not thinkingBudget (#10871)
 	case vertexGeneration(m) < 3:
 		think = ""
 	}
@@ -638,8 +640,7 @@ func (c googleCreds) mint(ctx context.Context, top bool) (string, time.Time, err
 		}
 		tok, exp, err := tokenGrant(ctx, url.Values{"grant_type": {"refresh_token"}, "client_id": {c.ClientID},
 			"client_secret": {c.ClientSecret}, "refresh_token": {c.RefreshToken}})
-		var r *tokenRefused
-		if errors.As(err, &r) && r.status < 500 && r.status != http.StatusRequestTimeout && r.status != http.StatusTooManyRequests {
+		if signInRefused(err) {
 			// revoked, or expired by the organization's session length
 			err = personRefused{err}
 		}

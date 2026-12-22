@@ -29,8 +29,8 @@ type Transcript struct {
 	TurnsBefore int `json:"turnsBefore,omitempty"`
 	// Tail is, for a gateway session (GatewayTranscriptAfter), its read
 	// stopped at transcriptMax: a read from Next gives more. Its Cut
-	// also says turns were dropped before the ones kept.
-	Tail  bool `json:"-"`
+	// also says a recorded part or partial line was clipped on disk.
+	Tail  bool `json:"tail,omitempty"`
 	size  int  // characters of Parts' text, kept up as they are added
 	whole bool
 }
@@ -39,6 +39,12 @@ type Transcript struct {
 // From, TranscriptAfter's n), when t stops before the session's end; 0
 // when it reaches it.
 func (t Transcript) Next() int {
+	if t.Source == "gateway" {
+		if !t.Tail {
+			return 0
+		}
+		return t.From + len(t.Parts)
+	}
 	if !t.Cut {
 		return 0
 	}
@@ -56,7 +62,7 @@ var ErrNoTranscript = errors.New("this agent's conversations can't be shown")
 // transcript.
 func HasTranscript(agent string) bool {
 	switch agent {
-	case "claude", "qoder", "qoder-cn", "codex", "pi", "raft", "cindy", "stepcode", "omp", "cursor", "opencode", "zcode", "kimi", "agy", "antigravity", "openmausbot", "catpaw", "dim", "liveagent", "workbuddy", "workbuddy-ai", "codebuddy", "hermes", "devin", "grok", "minimax-code":
+	case "claude", "qoder", "qoder-cn", "codex", "pi", "raft", "cindy", "stepcode", "omp", "cursor", "opencode", "zcode", "kimi", "agy", "antigravity", "openmausbot", "catpaw", "dim", "liveagent", "kirocrew", "workbuddy", "workbuddy-ai", "codebuddy", "hermes", "devin", "grok", "minimax-code":
 		return true
 	}
 	return false
@@ -278,6 +284,8 @@ func readTranscriptOf(s Session, keep func([]byte) bool, add func(bool, Part) bo
 		return dimTranscript(s, add)
 	case "liveagent":
 		return liveagentTranscript(s.Path, add)
+	case "kirocrew":
+		return kiroCrewTranscript(s.Path, keep, add)
 	case "devin":
 		return devinTranscript(s.Path, add)
 	case "minimax-code":

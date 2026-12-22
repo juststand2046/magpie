@@ -269,27 +269,70 @@ func callsFor(since time.Time, session, agent string) []Call {
 		}
 		return files[i].path < files[j].path
 	})
-	seen := msgCalls{}
 	capacity := 0
-	callsMu.Lock()
-	for _, f := range files {
-		if since.IsZero() || !f.mod.Before(modOf(since)) {
+	var keep []bool
+	if !since.IsZero() {
+		keep = make([]bool, len(files))
+		sinceNano := since.UnixNano()
+		mu.Lock()
+		for i, f := range files {
+			if st := cache[f.path]; st != nil && st.Size == f.size && st.Mod == f.mod.UnixNano() && !st.Last.IsZero() && !st.Last.Before(since) {
+				keep[i] = true
+			}
+		}
+		mu.Unlock()
+		callsMu.Lock()
+		for i, f := range files {
+			mayHave := false
+			if m, ok := callMeta[f.path]; ok {
+				if m.size == f.size && m.mod == f.mod.UnixNano() {
+					mayHave = m.latest != 0 && m.latest >= sinceNano
+				} else {
+					mayHave = true // file changed since last call read
+				}
+			} else {
+				mayHave = keep[i] || !f.changedTime().Before(since)
+			}
+			keep[i] = mayHave
+			if mayHave {
+				capacity += callCounts[f.path]
+			}
+		}
+		callsMu.Unlock()
+	} else {
+		callsMu.Lock()
+		for _, f := range files {
 			capacity += callCounts[f.path]
 		}
+		callsMu.Unlock()
 	}
-	callsMu.Unlock()
 	if session != "" {
 		capacity = 0
 	}
 	out := make([]Call, 0, capacity)
+	seen := msgCalls{}
 	cindy := cindyRoots()
-	for _, f := range files {
-		if !since.IsZero() && f.mod.Before(modOf(since)) {
+	for i, f := range files {
+		if !since.IsZero() && !keep[i] {
 			continue
 		}
-		st := readCalls(f)
 		ran := cindyRan(cindy, f.agent, f.path)
-		for _, c := range st.Calls {
+		// a file read before and unchanged since that the cache no longer
+		// holds is read from its shard straight into out, and kept as
+		// before: an open Usage page's look over all of a long history
+		// read each of its ~11k files into calls of its own, with an
+		// index of its messages, and kept it in place of another
+		// (callCache holds 64), every few seconds
+		from := len(out)
+		read, ok := out, false
+		if session == "" {
+			read, ok = scanKeptCalls(f, out)
+		}
+		if !ok {
+			read = append(out, readCalls(f).Calls...)
+		}
+		out = read[:from]
+		for _, c := range read[from:] {
 			if ran {
 				c.Agent = "cindy"
 			}
@@ -300,9 +343,38 @@ func callsFor(since time.Time, session, agent string) []Call {
 				out = append(out, c)
 			}
 		}
+		clear(read[len(out):]) // the strings of calls left out
 	}
 	sortCalls(out)
 	return out
+}
+
+// scanKeptCalls appends f's calls to out from its shard when the cache
+// does not hold f, f is unchanged since its calls were last read, and the
+// shard is this magpie's, as readCalls would have read them; ok is false
+// otherwise, and out is as it was.
+func scanKeptCalls(f file, out []Call) (_ []Call, ok bool) {
+	lock := callLock(f.path)
+	lock.Lock()
+	defer lock.Unlock()
+	callsMu.Lock()
+	_, held := callCache[f.path]
+	m, read := callMeta[f.path]
+	callsMu.Unlock()
+	if held || !read || m.size != f.size || m.mod != f.mod.UnixNano() {
+		return out, false
+	}
+	st, old := decodeCallFrames(f, false, out[len(out):], false)
+	if st == nil || old || st.Size != f.size || st.Mod != f.mod.UnixNano() {
+		if st != nil {
+			clear(st.Calls)
+		}
+		return out, false
+	}
+	if len(st.Calls) > 0 && cap(out) > len(out) && &out[:len(out)+1][len(out)] == &st.Calls[0] {
+		return out[:len(out)+len(st.Calls)], true
+	}
+	return append(out, st.Calls...), true
 }
 
 // msgCalls are the calls seen, by their Claude message id, with the
@@ -312,7 +384,19 @@ func callsFor(since time.Time, session, agent string) []Call {
 // without a request id is the message's one call, unless its calls had
 // two request ids and none was without; one with is the call of the same
 // id, or of none when the message had only that.
-type msgCalls map[string][]string
+type msgCalls map[string]msgReqs
+
+// msgReqs are a message's request ids, the first in place: most messages
+// have one, and a slice of its own for each was ~a third of what callsFor
+// allocated deduplicating a long history's calls.
+type msgReqs struct {
+	first string
+	more  []string
+}
+
+func (r msgReqs) only() bool { return len(r.more) == 0 }
+
+func (r msgReqs) holds(id string) bool { return r.first == id || slices.Contains(r.more, id) }
 
 func (s msgCalls) has(c *Call) bool {
 	reqs, ok := s[c.Msg]
@@ -320,9 +404,9 @@ func (s msgCalls) has(c *Call) bool {
 	case !ok:
 		return false
 	case c.RequestID == "":
-		return len(reqs) == 1 || slices.Contains(reqs, "")
+		return reqs.only() || reqs.holds("")
 	}
-	return slices.Contains(reqs, c.RequestID) || len(reqs) == 1 && reqs[0] == ""
+	return reqs.holds(c.RequestID) || reqs.only() && reqs.first == ""
 }
 
 // seen says whether c is one of s, and adds it when it is not. A copy
@@ -330,11 +414,16 @@ func (s msgCalls) has(c *Call) bool {
 // claudeCall's does.
 func (s msgCalls) seen(c *Call) bool {
 	if !s.has(c) {
-		s[c.Msg] = append(s[c.Msg], c.RequestID)
+		if reqs, ok := s[c.Msg]; ok {
+			reqs.more = append(reqs.more, c.RequestID)
+			s[c.Msg] = reqs
+		} else {
+			s[c.Msg] = msgReqs{first: c.RequestID}
+		}
 		return false
 	}
-	if reqs := s[c.Msg]; c.RequestID != "" && len(reqs) == 1 && reqs[0] == "" {
-		reqs[0] = c.RequestID
+	if reqs := s[c.Msg]; c.RequestID != "" && reqs.only() && reqs.first == "" {
+		s[c.Msg] = msgReqs{first: c.RequestID}
 	}
 	return true
 }
@@ -1607,6 +1696,12 @@ type CallSource struct {
 	Path, Key, Agent string
 	Size             int64
 	Modified         time.Time
+	// Changed is NTFS ChangeTime when Windows left Modified behind it,
+	// else zero (meaning Modified stands).
+	Changed time.Time
+	// Latest is the latest timestamp already parsed from this file at
+	// (Size, Modified) in sessions' cache, or zero if unknown.
+	Latest time.Time
 	// WSL is the distro the file is in, "" for this computer's
 	WSL string
 }
@@ -1619,12 +1714,15 @@ func CallSources() []CallSource { return callSourcesOf(callSources()) }
 // ~150ms of each rebuild.
 func CallSourcesAndCodexIdentities() ([]CallSource, map[string]CodexIdentity) {
 	codex := codexFiles()
+	// Refresh Codex summary parses before building CallSources so Latest is
+	// populated for changed rollouts whose NTFS ModTime stayed frozen.
+	identities := codexIdentitiesOf(codex)
 	// the listing is let go once its sources are taken: made new on each
 	// Requests and effort ask, it was ~100 MB of a minute of polls (#2278)
 	fs := callSourcesInto(listingBuf(), codex)
 	sources := callSourcesOf(fs)
 	putListingBuf(fs)
-	return sources, codexIdentitiesOf(codex)
+	return sources, identities
 }
 
 // listingBufs are listings a read takes and lets go of before it ends,
@@ -1650,8 +1748,39 @@ func callSourcesOf(fs []file) []CallSource {
 	kept := keptSources() // the calls of files no longer there (kept_calls.go)
 	out := make([]CallSource, 0, len(fs)+len(kept))
 	for _, f := range fs {
-		out = append(out, CallSource{f.path, f.key, f.agent, f.size, f.mod.Time(), f.m().wsl})
+		var changed time.Time
+		if f.changedDelta != 0 {
+			changed = f.changedTime()
+		}
+		out = append(out, CallSource{
+			Path:     f.path,
+			Key:      f.key,
+			Agent:    f.agent,
+			Size:     f.size,
+			Modified: f.mod.Time(),
+			Changed:  changed,
+			WSL:      f.m().wsl,
+		})
 	}
+	// Populate Latest from in-memory parses matching (Size, Modified) so
+	// callers pruning by since never skip a file whose ModTime lagged behind
+	// its parsed events. Locks are taken separately, never nested.
+	mu.Lock()
+	for i, f := range fs {
+		if st := cache[f.path]; st != nil && st.Size == f.size && st.Mod == f.mod.UnixNano() && !st.Last.IsZero() {
+			out[i].Latest = st.Last
+		}
+	}
+	mu.Unlock()
+	callsMu.Lock()
+	for i, f := range fs {
+		if m, ok := callMeta[f.path]; ok && m.size == f.size && m.mod == f.mod.UnixNano() && m.latest != 0 {
+			if t := time.Unix(0, m.latest); t.After(out[i].Latest) {
+				out[i].Latest = t
+			}
+		}
+	}
+	callsMu.Unlock()
 	return append(out, kept...)
 }
 

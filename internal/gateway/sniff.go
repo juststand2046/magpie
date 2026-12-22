@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -35,6 +36,10 @@ type usageSniffer struct {
 	end jsonEnd
 	// served: the model the reply says answered it, the last it named
 	served string
+	// servedHead: the model a stream event's headers named, as the
+	// ChatGPT backend says the model that ran the turn (servedInEvent);
+	// it wins over the model the reply's body names
+	servedHead string
 	// ended: the stream's last event went by (message_stop, [DONE],
 	// response.completed …) or an error that ends it
 	ended bool
@@ -370,6 +375,11 @@ func (s *usageSniffer) parse(b []byte) {
 			}
 			s.saw(v.Response.Model)
 			s.saw(v.Model)
+			if s.sse && (v.Type == "response.metadata" || v.Type == "response.created") {
+				if m := servedInEvent(b); m != "" {
+					s.servedHead = kept(s.servedHead, m)
+				}
+			}
 			if v.Response.Usage != nil {
 				s.u.add(v.Response.Usage.usage())
 			} else if v.Usage != nil {
@@ -393,7 +403,12 @@ func (s *usageSniffer) parse(b []byte) {
 				s.u.add(v.Message.Usage.usage())
 			}
 			if v.Usage != nil {
-				s.u.add(v.Usage.usage())
+				u := v.Usage.usage()
+				// a message_delta that counts the prompt counts it in
+				// place of message_start's, an estimate there included
+				// (deltaCountsPrompt)
+				u.restart = s.sse && v.Type == "message_delta" && deltaCountsPrompt(b, *v.Usage)
+				s.u.add(u)
 			}
 		}
 	}
@@ -691,7 +706,7 @@ func (s *usageSniffer) usage() Usage {
 		s.buf = nil
 	}
 	u := s.u
-	u.Served = s.served
+	u.Served = cmp.Or(s.servedHead, s.served)
 	u.searches = s.found.count()
 	return u
 }

@@ -73,9 +73,13 @@
   // The sidebar's head ("magpie chat") is 20px text in a 22px line that
   // clips what overflows it, so the g and p lost their descenders (Kevin8,
   // Chrome on Windows). A 28px line holds the font's whole height, and it
-  // stays centred where it was in its 48px row.
+  // stays centred where it was in its 48px row, with magpie's bird icon
+  // tinted in the head's own colour before the name (Kevin8 on Discord).
   var head = document.createElement("style");
-  head.textContent = ".appName-ac14ac{line-height:28px}";
+  head.textContent = [
+    ".appName-ac14ac{line-height:28px}",
+    '.appName-ac14ac::before{content:"";display:inline-block;vertical-align:-3px;width:20px;height:20px;margin-right:6px;background:currentColor;-webkit-mask:url("favicon.svg") center/contain no-repeat;mask:url("favicon.svg") center/contain no-repeat}',
+  ].join("\n");
   document.head.appendChild(head);
 
   // An image a model draws comes as a markdown image at magpie's image
@@ -90,16 +94,17 @@
     "zh-TW": { gone: "圖片只保留一小時，這張已過期。", draw: "要生成圖片，請在 magpie 的 設定 › 模型 › 影像 中選擇模型" },
     ja: { gone: "画像は 1 時間だけ保存されます。この画像は期限切れです。", draw: "画像を生成するには、magpie の 設定 › モデル › 画像 でモデルを選んでください" },
     de: { gone: "Bilder werden eine Stunde lang aufbewahrt; dieses ist abgelaufen.", draw: "Zum Erzeugen von Bildern ein Modell in magpie wählen: Einstellungen › Modelle › Bilder" },
+    ko: { gone: "이미지는 1시간만 보관돼요. 이 이미지는 만료됐어요.", draw: "이미지를 생성하려면 magpie의 설정 › 모델 › 이미지에서 모델을 선택해 주세요" },
   };
   // The page speaks zh-CN or en-US (its <html lang>): its Chinese is in
   // Traditional characters where the browser is, and its English is
-  // the browser's Japanese or German, which the page doesn't have.
+  // the browser's Japanese, German or Korean, which the page doesn't have.
   function words() {
     var page = (document.documentElement.lang || "").toLowerCase();
     var nav = (navigator.language || "en").toLowerCase();
     if (page.indexOf("zh") === 0) return /^zh-(tw|hk|mo|hant)/.test(nav) ? WORDS["zh-TW"] : WORDS.zh;
     if (page === "" && nav.indexOf("zh") === 0) return /^zh-(tw|hk|mo|hant)/.test(nav) ? WORDS["zh-TW"] : WORDS.zh;
-    return WORDS[nav.slice(0, 2) === "ja" || nav.slice(0, 2) === "de" ? nav.slice(0, 2) : "en"];
+    return WORDS[/^(ja|de|ko)/.test(nav) ? nav.slice(0, 2) : "en"];
   }
   var shot = document.createElement("style");
   shot.textContent = [
@@ -189,17 +194,20 @@
   }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-model"] });
 
   var css = [
-    "#magpie-model{position:fixed;top:12px;right:64px;z-index:2147483000;font:13px/1.2 system-ui,-apple-system,sans-serif;color-scheme:inherit}",
+    // 20px line-height on the button and menu spans so descenders (g, p, q, y)
+    // in custom routing group names aren't clipped by overflow:hidden on
+    // Windows Segoe UI / Microsoft YaHei (Kevin8 on Discord).
+    "#magpie-model{position:fixed;top:12px;right:64px;z-index:2147483000;font:13px/20px system-ui,-apple-system,sans-serif;color-scheme:inherit}",
     "#magpie-model button{all:unset;box-sizing:border-box;cursor:pointer}",
     "#magpie-model .mm-btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:8px;max-width:260px;color:#3a3a3c;color:light-dark(#3a3a3c,#e5e5ea);background:transparent;transition:background-color .15s ease}",
-    "#magpie-model .mm-btn span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+    "#magpie-model .mm-btn span{line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
     "#magpie-model .mm-btn svg{flex:none;opacity:.6}",
     "@media (hover:hover) and (pointer:fine){#magpie-model .mm-btn:hover{background:rgba(127,127,127,.12)}}",
     "#magpie-model .mm-btn:active{transform:scale(.97)}",
     "#magpie-model .mm-menu{position:absolute;top:36px;right:0;min-width:220px;max-width:min(360px,calc(100vw - 24px));max-height:min(420px,calc(100vh - 72px));overflow:auto;padding:4px;border-radius:10px;background:#fff;background:light-dark(#fff,#2c2c2e);box-shadow:0 0 0 .5px rgba(0,0,0,.12),0 8px 28px rgba(0,0,0,.16);transform-origin:top right;opacity:0;transform:scale(.95);transition:opacity .15s cubic-bezier(.23,1,.32,1),transform .15s cubic-bezier(.23,1,.32,1);pointer-events:none}",
     "#magpie-model.open .mm-menu{opacity:1;transform:none;pointer-events:auto;transition-duration:.2s}",
-    "#magpie-model .mm-item{display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;border-radius:6px;color:#1c1c1e;color:light-dark(#1c1c1e,#f2f2f7)}",
-    "#magpie-model .mm-item span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+    "#magpie-model .mm-item{display:flex;align-items:center;gap:8px;width:100%;padding:5px 10px;border-radius:6px;color:#1c1c1e;color:light-dark(#1c1c1e,#f2f2f7)}",
+    "#magpie-model .mm-item span{flex:1;line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
     "#magpie-model .mm-item:hover,#magpie-model .mm-item:focus-visible{background:rgba(127,127,127,.14)}",
     "#magpie-model .mm-item .mm-on{visibility:hidden}",
     "#magpie-model .mm-item[aria-checked=true] .mm-on{visibility:visible}",

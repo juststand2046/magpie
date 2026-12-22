@@ -152,9 +152,10 @@ func TestSummaryStateKeyMovesWithSettings(t *testing.T) {
 
 func stubPageSummary(t *testing.T, state func() string) {
 	t.Helper()
-	oldSummary, oldState := summarizePage, summaryState
-	t.Cleanup(func() { summarizePage, summaryState = oldSummary, oldState })
+	oldSummary, oldState, oldSources := summarizePage, summaryState, pageSources
+	t.Cleanup(func() { summarizePage, summaryState, pageSources = oldSummary, oldState, oldSources })
 	summaryState = func(*time.Location) string { return state() }
+	pageSources = func(usage.Period, *time.Location) (uint64, bool) { return 0, false }
 }
 
 func clearPageSummaries() {
@@ -310,4 +311,33 @@ func TestHeatmapCacheContextCancellation(t *testing.T) {
 			t.Fatalf("live waiter got res=%+v err=%v, want Calls=2 nil", liveRes, liveErr)
 		}
 	})
+}
+
+func TestPageAllInSeparatesCacheFromPageIn(t *testing.T) {
+	stubPageSummary(t, func() string { return "same" })
+	clearPageSummaries()
+	t.Cleanup(clearPageSummaries)
+	oldAll := summarizePageAll
+	t.Cleanup(func() { summarizePageAll = oldAll })
+
+	gwCalls, allCalls := 0, 0
+	summarizePage = func(usage.Period, int, *time.Location) usage.Summary {
+		gwCalls++
+		return usage.Summary{Totals: usage.Totals{Calls: 2}}
+	}
+	summarizePageAll = func(usage.Period, int, *time.Location) usage.Summary {
+		allCalls++
+		return usage.Summary{Totals: usage.Totals{Calls: 5}}
+	}
+
+	g1 := PageIn(usage.Today, time.UTC)
+	a1 := PageAllIn(usage.Today, time.UTC)
+	g2 := PageIn(usage.Today, time.UTC)
+	a2 := PageAllIn(usage.Today, time.UTC)
+	if g1.Calls != 2 || g2.Calls != 2 || a1.Calls != 5 || a2.Calls != 5 {
+		t.Fatalf("calls gw=(%d,%d) all=(%d,%d), want (2,2) and (5,5)", g1.Calls, g2.Calls, a1.Calls, a2.Calls)
+	}
+	if gwCalls != 1 || allCalls != 1 {
+		t.Fatalf("cache builds gw=%d all=%d, want 1 each", gwCalls, allCalls)
+	}
 }

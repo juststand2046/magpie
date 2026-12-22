@@ -5454,7 +5454,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 		rest, ok := strings.CutPrefix(name, bridgeMCPPrefix)
 		r.mu.Lock()
 		called := name
-		name = declaredName(r.names, rest)
+		name = resolveBridgeTool(r.names, r.tools, rest)
 		search := r.search != nil && name == r.searchName || r.fetchNames[name] ||
 			r.answerName != "" && name == r.answerName ||
 			r.advice != nil && name == advisorTool
@@ -5850,6 +5850,14 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 		}
 		if envelope.Type == "result" {
 			retell, answerAsked = false, false
+			if !envelope.IsError {
+				// a turn that went through on the account's sign-in: a
+				// refusal it had that wasn't known to be one is none
+				// (provider/claude_auth.go)
+				if user, own := ownerAccount(r.owned()); user != "" {
+					provider.NoteClaudeSignInWorked(user, r.loginVersion, own)
+				}
+			}
 			defer func() { refusedTill = time.Time{} }() // the next turn's is its own
 			silent, said := !begun, aside
 			begun, aside = false, ""
@@ -7095,6 +7103,25 @@ func declaredName(names map[string]string, name string) string {
 	return name
 }
 
+// resolveBridgeTool maps a bridge-stripped tool name rest back to the
+// caller's declared tool name. Beyond declaredName, if the run's model
+// dropped the middle "mcp__" from a client MCP tool and called
+// mcp__tools__<server>__<tool> while the client offered mcp__<server>__<tool>
+// (and not bare <server>__<tool>), recover that declared tool (#10312).
+func resolveBridgeTool(names map[string]string, tools map[string]bool, rest string) string {
+	name := declaredName(names, rest)
+	if name == rest && tools != nil && !tools[rest] && bridgeServerTool(rest) {
+		mcp := "mcp__" + rest
+		if tools[mcp] {
+			return mcp
+		}
+		if orig := declaredName(names, mcp); orig != mcp && tools[orig] {
+			return orig
+		}
+	}
+	return name
+}
+
 // bridgeServerTool says whether rest, a name the run's agent called with
 // bridgeMCPPrefix cut off, is a tool of a client MCP server sharing
 // bridgeMCPServer's name: <server>__<tool>. Claude Code's built-ins
@@ -8070,7 +8097,7 @@ func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	run.mu.Lock()
-	call.Name = declaredName(run.names, call.Name)
+	call.Name = resolveBridgeTool(run.names, run.tools, call.Name)
 	search, searchName, answerName := run.search, run.searchName, run.answerName
 	fetch, ownFetch, fetchFor := run.fetch, run.fetchNames[call.Name], run.fetchFor
 	advice, asker := run.advice, run.asker
@@ -9760,6 +9787,38 @@ func relay(w http.ResponseWriter, r *http.Request, from provider.Protocol, name 
 	return relayFailing(w, r, from, name, req, events, usage, func(int, string) { abort() }, begin, ended)
 }
 
+// relayText gathers KText deltas for relayFailing's ended callback without
+// quadratic string copying (#10850): a single-delta reply stays as is, and
+// from the second delta onward textRope gathers the chunks linearly.
+type relayText struct {
+	first string
+	rope  textRope
+	multi bool
+}
+
+func (t *relayText) add(s string) {
+	if s == "" {
+		return
+	}
+	if !t.multi {
+		if t.first == "" {
+			t.first = s
+			return
+		}
+		t.rope.WriteString(t.first)
+		t.first = ""
+		t.multi = true
+	}
+	t.rope.WriteString(s)
+}
+
+func (t *relayText) text() string {
+	if !t.multi {
+		return t.first
+	}
+	return t.rope.String()
+}
+
 // relayFailing is relay with abort told the status and words the client
 // is answered with (bridgeFailed).
 func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol, name string, req *Request, events <-chan Event, usage *Usage,
@@ -9821,7 +9880,8 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 		sw := newSSEWriter(w)
 		sw.member = memberWriterOf(r)
 		enc := encoder(from, sw, req, usage)
-		var failed, said, stop string
+		var failed, stop string
+		var said relayText
 		see := func(ev Event) {
 			switch ev.Kind {
 			case KAlive:
@@ -9838,7 +9898,7 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 				usage.add(ev.Usage)
 				usage.add(Usage{Served: ev.Model, RequestID: ev.RequestID})
 			case KText:
-				said += ev.Text
+				said.add(ev.Text)
 			case KStop:
 				stop = ev.Stop
 			}
@@ -9856,14 +9916,15 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 			see(ev)
 			return true
 		})
+		reply := said.text()
 		// a reply that ended with neither its stop nor an error was cut
 		// short, or never said: finished, it went as the turn's end, the
 		// client taking nothing, or part of the answer, for the answer
 		if failed == "" && stop == "" && r.Context().Err() == nil {
-			see(Event{Kind: KError, Text: name + ": " + unansweredWhy(said), Status: http.StatusBadGateway})
+			see(Event{Kind: KError, Text: name + ": " + unansweredWhy(reply), Status: http.StatusBadGateway})
 		}
 		// before the reply's last event, which the agent may answer at once
-		ended(said, stop, failed == "" && r.Context().Err() == nil)
+		ended(reply, stop, failed == "" && r.Context().Err() == nil)
 		// an error event already ended the reply in the client's protocol
 		if failed == "" {
 			enc.finish()
@@ -9871,21 +9932,23 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 		return 200, failed
 	}
 	var col collector
-	var said, stop string
+	var said relayText
+	var stop string
 	for ev := range events {
 		switch ev.Kind {
 		case KText:
-			said += ev.Text
+			said.add(ev.Text)
 		case KStop:
 			stop = ev.Stop
 		}
 		col.add(ev)
 	}
+	reply := said.text()
 	if col.err == "" && stop == "" && r.Context().Err() == nil {
 		// as in a stream: an answer of nothing, the reply's segment
 		// closed with nothing said, went as a 200 with content null and
 		// no usage (steven_4422)
-		col.err, col.errStatus = unansweredWhy(said), http.StatusBadGateway
+		col.err, col.errStatus = unansweredWhy(reply), http.StatusBadGateway
 	}
 	if col.err != "" {
 		// a status, as in a stream, so another account can take over;
@@ -9906,7 +9969,7 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 		msg = thirdPartyRefused(name, req, code, msg)
 		return writeError(w, from, code, name+": "+msg), msg
 	}
-	ended(said, stop, col.err == "" && r.Context().Err() == nil)
+	ended(reply, stop, col.err == "" && r.Context().Err() == nil)
 	if begin != nil {
 		begin()
 	}

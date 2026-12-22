@@ -1692,14 +1692,14 @@ func (b *promptBuilder) responses(body []byte) bool {
 	b.from, b.model = provider.Responses, req.Model
 	b.held = req.Previous != ""
 	var ins string
-	if decodeJSONView(req.Instructions, &ins) == nil && ins != "" {
+	if decodePart(req.Instructions, &ins, shareRaw) == nil && ins != "" {
 		b.systemText(ins, "prompt")
 	}
 	for _, t := range req.Tools {
 		b.responsesTool(t)
 	}
 	var s string
-	if decodeJSONView(req.Input, &s) == nil {
+	if decodePart(req.Input, &s, shareRaw) == nil {
 		b.newTurn()
 		b.userText(s)
 		return true
@@ -1720,7 +1720,7 @@ func (b *promptBuilder) responsesTool(t json.RawMessage) {
 			Name string `json:"name"`
 		} `json:"function"`
 	}
-	_ = decodeJSONView(t, &d)
+	_ = decodePart(t, &d, shareRaw)
 	name := d.Name
 	if name == "" && d.Function != nil {
 		name = d.Function.Name
@@ -1770,7 +1770,7 @@ func (b *promptBuilder) responsesItem(raw json.RawMessage) {
 		Encrypted json.RawMessage `json:"encrypted_content"`
 		Action    json.RawMessage `json:"action"`
 	}
-	if decodeJSONView(raw, &it) != nil {
+	if decodePart(raw, &it, shareRaw) != nil {
 		return
 	}
 	sealed, ok := sealedLen(it.Encrypted)
@@ -1855,7 +1855,7 @@ func (b *promptBuilder) responsesItem(raw json.RawMessage) {
 		}
 		n := 0
 		var s string
-		if decodeJSONView(it.Output, &s) == nil {
+		if decodePart(it.Output, &s, shareRaw) == nil {
 			n = tokensOf(s)
 		} else {
 			var texts []string
@@ -1923,9 +1923,11 @@ func (b *promptBuilder) sourceTokens(typ string, src []byte) int {
 	return b.image("", src)
 }
 
+// responsesContent reads a part list or a string a decode gave as raw
+// (valid: decodePart), as every caller has it.
 func responsesContent(c json.RawMessage) []rPart {
 	var s string
-	if decodeJSONView(c, &s) == nil {
+	if decodePart(c, &s, shareRaw) == nil {
 		return []rPart{{text: s}}
 	}
 	var ps []struct {
@@ -1934,7 +1936,7 @@ func responsesContent(c json.RawMessage) []rPart {
 		ImageURL json.RawMessage `json:"image_url"`
 		Detail   string          `json:"detail"`
 	}
-	_ = decodeJSONView(c, &ps)
+	_ = decodePart(c, &ps, shareRaw)
 	out := make([]rPart, 0, len(ps))
 	for _, p := range ps {
 		out = append(out, rPart{text: p.Text, image: p.Type == "input_image" || p.Type == "input_file" || p.Type == "image_url", src: p.ImageURL,
@@ -1968,10 +1970,13 @@ func (b *promptBuilder) chatCompletions(body []byte) bool {
 			Role       string          `json:"role"`
 			Content    json.RawMessage `json:"content"`
 			ToolCallID string          `json:"tool_call_id"`
-			// Reasoning: a string, read only for its size unless the
-			// pieces are kept (chatReasoningCounted)
-			Reasoning json.RawMessage `json:"reasoning_content"`
-			ToolCalls []struct {
+			// Reasoning: a string (or OpenRouter-style reasoning_details array),
+			// read only for its size unless the pieces are kept (#10301)
+			Reasoning        json.RawMessage `json:"reasoning_content"`
+			ReasoningAlt     json.RawMessage `json:"reasoning"`
+			ReasoningText    json.RawMessage `json:"reasoning_text"`
+			ReasoningDetails json.RawMessage `json:"reasoning_details"`
+			ToolCalls        []struct {
 				ID       string `json:"id"`
 				Function struct {
 					Name      string `json:"name"`
@@ -2027,7 +2032,7 @@ func (b *promptBuilder) chatCompletions(body []byte) bool {
 			b.result(m.ToolCallID, n, txt("result", strings.Join(texts, "\n")))
 		default:
 			// its reasoning, what it said and its calls, a piece each
-			if !b.chatReasoning(m.Reasoning) {
+			if !b.chatReasoning(m.Reasoning, m.ReasoningAlt, m.ReasoningText, m.ReasoningDetails) {
 				return false
 			}
 			b.chatSaid(m.Content)
@@ -2041,25 +2046,66 @@ func (b *promptBuilder) chatCompletions(body []byte) bool {
 	return true
 }
 
-// chatReasoning adds a Chat assistant message's reasoning_content, raw:
-// counted off the JSON when only sizes are read, its text when the pieces
-// are kept. false when it is no string, as decoding it into one failed.
-func (b *promptBuilder) chatReasoning(raw json.RawMessage) bool {
-	raw = trimJSON(raw)
-	if len(raw) == 0 || string(raw) == "null" {
+// chatReasoning adds a Chat assistant message's thinking from the first
+// non-empty field in messageReasoning order (reasoning_content, reasoning,
+// reasoning_text, reasoning_details), matching chat.go's chatReasoning so
+// replayed reasoning isn't missed and misattributed to PartUpstream (#10301).
+// Counted off the JSON when only sizes are read, its text when the pieces
+// are kept. false when reasoning_content is not a JSON string.
+func (b *promptBuilder) chatReasoning(content, reasoning, text, details json.RawMessage) bool {
+	for i, raw := range [...]json.RawMessage{content, reasoning, text} {
+		raw = trimJSON(raw)
+		if len(raw) == 0 || string(raw) == "null" || string(raw) == `""` {
+			continue
+		}
+		if !b.keep {
+			if n, size, ok := tokensAndLenJSONString(raw); ok {
+				if size == 0 {
+					continue
+				}
+				b.chat(n, PromptPiece{Role: "thinking", Size: size})
+				return true
+			}
+		}
+		var think string
+		if decodeJSONView(raw, &think) != nil {
+			if i == 0 {
+				return false
+			}
+			continue
+		}
+		if think == "" {
+			continue
+		}
+		b.chat(tokensOf(think), txt("thinking", think))
 		return true
 	}
-	if !b.keep {
-		if n, size, ok := tokensAndLenJSONString(raw); ok {
-			b.chat(n, PromptPiece{Role: "thinking", Size: size})
-			return true
+	details = trimJSON(details)
+	if len(details) == 0 || string(details) == "null" {
+		return true
+	}
+	var parts []struct {
+		Text    string `json:"text"`
+		Summary string `json:"summary"`
+	}
+	if decodeJSONView(details, &parts) != nil {
+		return true
+	}
+	var sb strings.Builder
+	for _, d := range parts {
+		if d.Text != "" {
+			sb.WriteString(d.Text)
+		} else if d.Summary != "" {
+			sb.WriteString(d.Summary)
 		}
 	}
-	var think string
-	if decodeJSONView(raw, &think) != nil {
-		return false
+	if think := sb.String(); think != "" {
+		if !b.keep {
+			b.chat(tokensOf(think), PromptPiece{Role: "thinking", Size: len(think)})
+		} else {
+			b.chat(tokensOf(think), txt("thinking", think))
+		}
 	}
-	b.chat(tokensOf(think), txt("thinking", think))
 	return true
 }
 

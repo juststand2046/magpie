@@ -26,7 +26,7 @@ import (
 // whose sha256 the release has, its one API origin is magpie's own path,
 // and magpie.js (served as chatPageScript) is loaded before its script.
 func TestChatPageIsTheRelease(t *testing.T) {
-	sum := sha256.Sum256(chatDemoZip)
+	sum := sha256.Sum256(chatDemoRelease(t))
 	if hex.EncodeToString(sum[:]) != chatDemoSHA256 {
 		t.Fatal("the embedded chat-demo zip isn't v0.1.1's")
 	}
@@ -174,6 +174,18 @@ func TestChatPageHeadClass(t *testing.T) {
 	}
 	if !strings.Contains(string(chatPageJS), `.appName-ac14ac{line-height:28px}`) {
 		t.Error("magpie.js doesn't give .appName-ac14ac a 28px line")
+	}
+	if !strings.Contains(string(chatPageJS), `.appName-ac14ac::before{`) || !strings.Contains(string(chatPageJS), `favicon.svg`) {
+		t.Error("magpie.js doesn't show magpie's icon before .appName-ac14ac")
+	}
+	if !strings.Contains(string(chatPageJS), `#magpie-model .mm-item span{flex:1;line-height:20px;`) {
+		t.Error("magpie.js doesn't give #magpie-model .mm-item span a 20px line-height for descenders")
+	}
+	if idx := string(files["index.html"]); !strings.Contains(idx, `<link rel="icon" href="favicon.svg" type="image/svg+xml">`) {
+		t.Errorf("index.html doesn't link favicon.svg: %s", idx)
+	}
+	if !bytes.Equal(files[chatPageIconFile], chatPageIcon) || !bytes.Contains(chatPageIcon, []byte("<svg")) {
+		t.Error("favicon.svg isn't served with magpie's bird SVG")
 	}
 }
 

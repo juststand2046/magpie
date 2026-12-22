@@ -38,6 +38,22 @@ type agentCLI struct {
 	setup  bool
 }
 
+type installProgressKey struct{}
+
+// WithInstallProgress is ctx carrying progress, told how many bytes of
+// how many (0 when unknown) a CLI's installer has downloaded, by the
+// installers that say (a plugin's, plugin.InstallCLIProgress).
+func WithInstallProgress(ctx context.Context, progress func(done, total int64)) context.Context {
+	return context.WithValue(ctx, installProgressKey{}, progress)
+}
+
+// InstallProgress is the progress WithInstallProgress put on ctx, nil for
+// none.
+func InstallProgress(ctx context.Context) func(done, total int64) {
+	f, _ := ctx.Value(installProgressKey{}).(func(done, total int64))
+	return f
+}
+
 func cliFor(agent string) (agentCLI, bool) {
 	switch agent {
 	case "claude":
@@ -63,7 +79,7 @@ func cliFor(agent string) (agentCLI, bool) {
 			sh: "curl https://cursor.com/install -fsS | bash",
 			ps: "irm 'https://cursor.com/install?win32=true' | iex"}, true
 	case "grok":
-		return agentCLI{Name: "Grok Build", find: func() string { return GrokExecutable() },
+		return agentCLI{Name: "Grok Build CLI", find: func() string { return GrokExecutable() },
 			sh:     "curl -fsSL https://x.ai/cli/install.sh | bash",
 			ps:     "irm https://x.ai/cli/install.ps1 | iex",
 			native: installGrokBuild}, true

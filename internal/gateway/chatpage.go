@@ -25,6 +25,7 @@ import (
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/zipzstd"
 )
 
 // ChatPagePath is DeepSeek's open-source web chat page (deepseek-ai/
@@ -34,15 +35,15 @@ import (
 // The release's bundle names https://api.deepseek.com once, as the
 // origin it calls; it is served with the gateway's address and this path
 // in its place, so the page calls the routes below at the address it was
-// opened at. Nothing is built: the zip is embedded as released, and
-// TestChatPageZip holds it to the release's own sha256.
+// opened at. Nothing is built: the zip is the release's (chatDemoZip),
+// and TestChatPageIsTheRelease holds it to the release's own sha256.
 const ChatPagePath = "/deepseek-chat"
-
-//go:embed chatpage/chat-demo-v0.1.1.zip
-var chatDemoZip []byte
 
 //go:embed chatpage/magpie.js
 var chatPageJS []byte
+
+//go:embed chatpage/favicon.svg
+var chatPageIcon []byte
 
 // chatPageScript is the path chatPageJS is served at, beside index.html.
 // It was magpie.js until EasyPrivacy's generic /magpie.js rule (for
@@ -54,6 +55,11 @@ var chatPageJS []byte
 // no-cache with no service worker, so no browser still asks for the old
 // name.
 const chatPageScript = "page.js"
+
+// chatPageIconFile is the path chatPageIcon is served at, beside index.html:
+// the browser tab's icon and the sidebar head's bird (Kevin8 on Discord),
+// without "magpie" in its URL (TestChatPageNamesNoMagpie).
+const chatPageIconFile = "favicon.svg"
 
 // chatDemoSHA256 is the release asset's digest, as GitHub lists it for
 // chat-demo-v0.1.1.zip.
@@ -128,6 +134,7 @@ var chatPageFiles = sync.OnceValues(func() (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	zipzstd.Register(zr) // a release build's (chatpage_packed.go)
 	files := map[string][]byte{}
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
@@ -155,11 +162,16 @@ var chatPageFiles = sync.OnceValues(func() (map[string][]byte, error) {
 	if at < 0 {
 		return nil, errors.New("the page's index.html loads no " + chatDemoMain)
 	}
-	files["index.html"] = slices.Concat(index[:at], []byte(`<script defer src="`+chatPageScript+`"></script>`), index[at:])
+	iconTag := `<link rel="icon" href="` + chatPageIconFile + `" type="image/svg+xml">`
+	files["index.html"] = slices.Concat(index[:at], []byte(iconTag+`<script defer src="`+chatPageScript+`"></script>`), index[at:])
 	if _, ok := files[chatPageScript]; ok {
 		return nil, errors.New("the page's release has a " + chatPageScript + " of its own")
 	}
+	if _, ok := files[chatPageIconFile]; ok {
+		return nil, errors.New("the page's release has a " + chatPageIconFile + " of its own")
+	}
 	files[chatPageScript] = chatPageJS
+	files[chatPageIconFile] = chatPageIcon
 	return files, nil
 })
 

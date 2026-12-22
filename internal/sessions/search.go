@@ -399,6 +399,11 @@ func searchSession(ctx context.Context, s Session, needle string, typed bool) (H
 		return Hit{}, false, ErrNoTranscript
 	}
 	raw := rawNeedle(needle)
+	// Crew writes non-ASCII text as JSON escapes. Neither the file nor
+	// the line can be ruled out by looking for a literal Chinese word.
+	if s.Agent == "kirocrew" && len(needle) != utf8.RuneCountInString(needle) {
+		raw = ""
+	}
 	if linesFile(s) && !mayHold(ctx, s.Path, raw) {
 		return Hit{}, false, nil
 	}
@@ -461,15 +466,22 @@ func SearchGateway(ctx context.Context, agent, id, needle string) (Hit, bool, er
 	if !gatewayMayHold(ctx, agent, id, needle) {
 		return Hit{}, false, ctx.Err()
 	}
-	t, err := GatewayTranscript(agent, id)
+	m := matcher{needle: needle}
+	_, _, err := readGatewayParts(agent, id, func(_ bool, p Part) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		p, ok := keep(p)
+		if !ok {
+			return true
+		}
+		return m.add(p)
+	})
 	if err != nil {
 		return Hit{}, false, err
 	}
-	m := matcher{needle: needle}
-	for _, p := range t.Parts {
-		if !m.add(p) {
-			break
-		}
+	if ctx.Err() != nil && !m.found {
+		return Hit{}, false, ctx.Err()
 	}
 	return m.hit, m.found, nil
 }

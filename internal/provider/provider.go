@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -30,6 +29,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
+	"github.com/yetone/magpie/internal/lazy"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/settings"
@@ -235,6 +235,15 @@ type Provider struct {
 	// old Codex configuration that had no such choice. It is kept on this
 	// computer with SwitchOnly, and lets false stay off after a restart.
 	AutoSwitchSet bool `json:"autoSwitchSet,omitempty"`
+	// PiAutoSwitch, on Codex's subscription, has magpie rotate Pi's own
+	// ChatGPT login (~/.pi/agent/auth.json, pi_switch.go) to the next
+	// eligible account with room when the one Pi uses is spent (ErEbus on
+	// Discord). Off by default, kept on this computer.
+	PiAutoSwitch bool `json:"piAutoSwitch,omitempty"`
+	// PiPool optionally restricts PiAutoSwitch to these ChatGPT accounts
+	// (case-insensitive). Empty means every eligible enabled ChatGPT account
+	// not held by Codex is a candidate. Kept on this computer.
+	PiPool []string `json:"piPool,omitempty"`
 	// KeepSelf, on a Remote magpie that turned out to be this magpie
 	// (SelfAnswered), keeps it in routing anyway: left alone, such a
 	// provider is left out (SelfLeftOut). It is this computer's own, as
@@ -357,6 +366,14 @@ type Provider struct {
 	// (noteBusy): the agent is told, or the group's other members are
 	// asked (#1421). Off, the default, it is asked again as before.
 	RetryInPlaceOff bool `json:"retryInPlaceOff,omitempty"`
+	// RetryCount, RetryCodes and PassCodes are its own of Settings' (how
+	// many more times a failed request is asked again in place, the
+	// statuses asked again and those that go straight to the agent,
+	// #10287), each over the one in Settings when set. RetryInPlaceOff
+	// asks it again in place no matter the count.
+	RetryCount *int   `json:"retryCount,omitempty"`
+	RetryCodes string `json:"retryCodes,omitempty"`
+	PassCodes  string `json:"passCodes,omitempty"`
 
 	// PriceRate is what the provider charges against the official price
 	// (ITea312, #819): a relay that bills 0.8× or 1.5× of it. It scales the
@@ -536,8 +553,8 @@ type Provider struct {
 	// host to HTTP for a while once it refuses the handshake, as
 	// chatgpt.com is; SocketOn tries it every time and falls back without
 	// that; SocketOff is HTTP alone. "", the default, is auto for ChatGPT
-	// and a key's provider at an https Responses URL, HTTP alone elsewhere
-	// (SocketMode). ChatGPT and a provider of a key with a Responses URL
+	// and a key's provider at OpenAI's own https Responses URL, HTTP alone
+	// elsewhere, a relay included (SocketMode, #10309). ChatGPT and a provider of a key with a Responses URL
 	// take it (TakesSocket), and a Copilot account takes off (#9074). Set
 	// with `magpie provider set <id> socket=`.
 	Socket string `json:"socket,omitempty"`
@@ -596,6 +613,15 @@ type Provider struct {
 	// signed-in account keeps it with its model picks (withPicks). See
 	// SkipsRedaction.
 	Unredacted bool `json:"unredacted,omitempty"`
+
+	// ReplayReasoning has a Chat upstream given the reasoning_content a
+	// conversation already carries, even when its host and model aren't
+	// known to want it. A Responses history translated to Chat otherwise
+	// loses the thinking on a tool loop of a local or relayed model. Only
+	// reasoning the history has is sent: a tool turn without any is not
+	// filled with a space (chatWantsReasoning stays the upstream's own
+	// rule). Set with `magpie provider set <id> replay-reasoning=on|off`.
+	ReplayReasoning bool `json:"replayReasoning,omitempty"`
 
 	// InsecureTLS has magpie take the certificate of the provider's own
 	// HTTPS host as it is, unchecked (#2383, fangzhengjin: a vLLM on the
@@ -687,6 +713,12 @@ type Provider struct {
 	// which the list never left out on purpose (see AccountServes). A list
 	// saved before it was kept has none, and is read by release date.
 	AccountModelsSeen map[string][]string `json:"accountModelsSeen,omitempty"`
+	// AccountAdded is, for each account (its name in lower case) or key
+	// (its KeyID), the model ids the user added to it beyond the
+	// provider's list (account_added.go): a model a Claude account was
+	// given that no list names. They are listed with the provider's, and
+	// go to the accounts that added them alone.
+	AccountAdded map[string][]string `json:"accountAdded,omitempty"`
 	// AccountCaps is, for a subscription, the share (1–99) of its usage
 	// windows each account the user capped is used to at most, by its name
 	// in lower case: past it, routing takes the account for used up until
@@ -793,6 +825,16 @@ type Provider struct {
 	// keyPeak is the peak hours read with the key's rate (#7286), set by
 	// atKeyRate alone when it prices at that rate
 	keyPeak *keyRatePeak
+	// relayPriced says the key is priced at its new-api relay's own prices
+	// read from the relay, times relayRate (its group's ratio × the top-up
+	// rate × the key's factor), for a model the relay prices by the token
+	// (relay_price_read.go); set by atKeyRate alone
+	relayPriced bool
+	relayRate   float64
+	// modelAPIs holds unsaved per-model API overrides for one in-memory
+	// operation (such as testing a model in the editor before Save); set by
+	// WithModelAPIs alone. An empty protocol clears a saved override to Auto.
+	modelAPIs map[string]Protocol
 
 	// BalanceURL, when set, is where the vendor tells what is left on a
 	// key, asked with the key the way a chat request carries it; BalancePath
@@ -861,6 +903,15 @@ type Provider struct {
 	// Models the user chose to expose. Empty means "the preset's picks, or
 	// everything the vendor lists when that list is short" — unless NoModels.
 	Models []string `json:"models,omitempty"`
+	// Match are patterns picking models beside Models, as a routing
+	// group's Match does (groupmatch.go: a glob with *, "re:…", "free:…"),
+	// over the model's "provider/model" id or its own id (abcd___1 on
+	// Discord: every GLM OpenCode lists, today's and those it lists
+	// later). What they match is worked out each time the provider is
+	// read (MatchedOf), never written into Models. With patterns and no
+	// Models, only the models they match are served, none while they
+	// match none. A file without it reads as before. See pickmatch.go.
+	Match []string `json:"match,omitempty"`
 	// NoModels is the user's Select none (#1818): with no Models picked,
 	// none of its models are served — not to agents, not to any routing
 	// group, not by a "provider/model" id — while its balance and usage
@@ -1268,7 +1319,7 @@ func sharedAll() []Provider {
 	// each account, settings.json was parsed for every account of every
 	// model's price (agent.magpieModels, the GUI's drift every 15s and dsh's
 	// round every 30s), most of an idle magpie's CPU (xsw on Discord)
-	off := sync.OnceValue(func() bool { return settings.AccountDiscoveryOffIn(heldSettings()) })
+	off := lazy.Value(func() bool { return settings.AccountDiscoveryOffIn(heldSettings()) })
 	for i, p := range held {
 		if p.Account != nil && off() && !p.publicAccount() {
 			out := held[:i:i] // the first append copies
@@ -1290,6 +1341,7 @@ func (p Provider) clone() Provider {
 	p.Keys = slices.Clone(p.Keys)
 	p.Fallback = slices.Clone(p.Fallback)
 	p.Models = slices.Clone(p.Models)
+	p.Match = slices.Clone(p.Match)
 	p.PickedFrom = slices.Clone(p.PickedFrom)
 	p.Delisted = slices.Clone(p.Delisted)
 	p.AutoInclude = slices.Clone(p.AutoInclude)
@@ -1343,6 +1395,13 @@ func (p Provider) clone() Provider {
 		}
 		p.AccountModelsSeen = m
 	}
+	if p.AccountAdded != nil {
+		m := make(map[string][]string, len(p.AccountAdded))
+		for k, v := range p.AccountAdded {
+			m[k] = slices.Clone(v)
+		}
+		p.AccountAdded = m
+	}
 	p.RateWindows = slices.Clone(p.RateWindows)
 	p.Addresses = slices.Clone(p.Addresses)
 	p.HiddenDrawers = slices.Clone(p.HiddenDrawers)
@@ -1362,6 +1421,10 @@ func (p Provider) clone() Provider {
 	if p.MaxAccounts != nil {
 		v := *p.MaxAccounts
 		p.MaxAccounts = &v
+	}
+	if p.RetryCount != nil {
+		v := *p.RetryCount
+		p.RetryCount = &v
 	}
 	if p.ZhipuTeam != nil {
 		v := *p.ZhipuTeam
@@ -1493,6 +1556,8 @@ func accountSettings(a, pk Provider) Provider {
 	a.Models, a.Unlisted, a.Off, a.Fallback, a.Routing, a.Affinity, a.KeepLogin, a.KeepLoginAs, a.Contexts, a.Family = pk.Models, pk.Unlisted, pk.Off, pk.Fallback, pk.Routing, pk.Affinity, pk.KeepLogin, pk.KeepLoginAs, pk.Contexts, pk.Family
 	a.OffUntil = pk.OffUntil // a timed stop (provider_off_until.go)
 	a.SwitchOnly, a.RestartApp, a.AutoSwitch, a.AutoSwitchSet = pk.SwitchOnly, pk.RestartApp, pk.AutoSwitch, pk.AutoSwitchSet
+	a.PiAutoSwitch, a.PiPool = pk.PiAutoSwitch, slices.Clone(pk.PiPool)
+
 	a.Isolated = pk.Isolated
 	a.Sink, a.NoModels, a.BestInFamily, a.FreeOnly = pk.Sink, pk.NoModels, pk.BestInFamily, pk.FreeOnly
 	a.NativeCompaction = pk.NativeCompaction
@@ -1505,7 +1570,10 @@ func accountSettings(a, pk Provider) Provider {
 	// Send requests unmasked, the user's for a subscription and a
 	// plugin's provider too (isee1_1 on Discord)
 	a.Unredacted = pk.Unredacted
+	// Replay a conversation's reasoning_content to a Chat upstream
+	a.ReplayReasoning = pk.ReplayReasoning
 	a.Proxy, a.AccountProxies, a.AccountModels, a.AccountModelsAll, a.AccountModelsSeen = pk.Proxy, pk.AccountProxies, pk.AccountModels, pk.AccountModelsAll, pk.AccountModelsSeen
+	a.AccountAdded = pk.AccountAdded
 	a.AccountCaps, a.AccountWindowCaps, a.AccountWindowAmounts = pk.AccountCaps, pk.AccountWindowCaps, pk.AccountWindowAmounts
 	a.AccountCapsPermille, a.AccountWindowCapsPermille = pk.AccountCapsPermille, pk.AccountWindowCapsPermille
 	a.CapStop, a.CapCareful = pk.CapStop, pk.CapCareful
@@ -1531,6 +1599,8 @@ func accountSettings(a, pk Provider) Provider {
 	// and the most they rest for a limit, and whether one is asked again
 	// in place (#1421)
 	a.LimitRestCap, a.RetryInPlaceOff = pk.LimitRestCap, pk.RetryInPlaceOff
+	// and how often and on what it is asked again (#10287)
+	a.RetryCount, a.RetryCodes, a.PassCodes = pk.RetryCount, pk.RetryCodes, pk.PassCodes
 	// what it bills against the official price (#819): an account's editor
 	// sets it as a key provider's does (PaulT on Discord, Codex)
 	a.PriceRate = pk.PriceRate
@@ -1974,7 +2044,9 @@ func delistedWith(p Provider, was *Provider) []string {
 //
 // A plugin's list is followed in the background too: the listing after a
 // sign-out sets aside the picks of models gone with the account
-// (plugin.OnRelisted), and an editor open meanwhile still holds them.
+// (plugin.OnRelisted), and an editor open meanwhile still holds them. So
+// is any list fetched on a schedule (KeepListsFresh), a vendor's list of
+// a provider of keys by default (KeptListEvery).
 func goneKeptAside(p Provider, was *Provider) ([]string, []string) {
 	if was == nil || len(was.Delisted) == 0 || len(p.Models) == 0 {
 		return p.Models, p.Delisted
@@ -1982,10 +2054,10 @@ func goneKeptAside(p Provider, was *Provider) ([]string, []string) {
 	plugged := false
 	if !p.IsRemoteMagpie() {
 		q, err := Find(p.ID)
-		if err != nil || !q.IsPlugin() {
+		if err != nil || !q.ListFollowed() {
 			return p.Models, p.Delisted
 		}
-		plugged = true
+		plugged = q.IsPlugin()
 	}
 	now := liveIDs(p.ID)
 	if plugged {
@@ -2199,6 +2271,7 @@ func AddCopy(p Provider, from string) (string, error) {
 	p.Searches = p.Searches || src.Searches
 	p.NativeFetch = p.NativeFetch || src.NativeFetch
 	p.Unredacted = p.Unredacted || src.Unredacted
+	p.ReplayReasoning = p.ReplayReasoning || src.ReplayReasoning
 	p.NoStandIn = p.NoStandIn || src.NoStandIn
 	p.CountFree = p.CountFree || src.CountFree
 	if p.Billing == "" {
@@ -2566,6 +2639,7 @@ func normalize(p Provider) Provider {
 	p.AccountModels = normalAccountModels(p.AccountModels)
 	p.AccountModelsAll = normalModelsAll(p.AccountModelsAll, p.AccountModels)
 	p.AccountModelsSeen = normalModelsSeen(p.AccountModelsSeen, p.AccountModels)
+	p.AccountAdded = normalAccountModels(p.AccountAdded)
 	p.AccountCaps = normalAccountCaps(p.AccountCaps)
 	p.AccountWindowCaps = normalWindowCaps(p.AccountWindowCaps)
 	p.AccountCapsPermille = normalCapsPermille(p.AccountCapsPermille, p.AccountCaps)
@@ -2588,10 +2662,16 @@ func normalize(p Provider) Provider {
 	if RateReadHoursOK(p.RateReadHours) != "" {
 		p.RateReadHours = 0
 	}
-	if len(p.Models) > 0 {
+	p.Match = cleanMatch(p.Match)
+	if p.picking() {
 		p.NoModels = false // a pick is no longer Select none
+		if p.DecideOnly() {
+			// Bailian's decision model picked by the id it had before
+			// 12-15 is the one it has now (DecideModelSent)
+			p.Models = p.currentPicks(p.Models)
+		}
 	}
-	if len(p.Models) > 0 || p.NoModels {
+	if p.picking() || p.NoModels {
 		p.BestInFamily = false // nor Best in family
 		p.FreeOnly = false     // nor Free only
 	}
@@ -2697,6 +2777,12 @@ func normalize(p Provider) Provider {
 	if p.Decide == "" {
 		p.Decide = p.googleDecisions()
 	}
+	// one asked at NVIDIA NIM's hosted API, the nvidia preset's or a
+	// custom one at its host, answers Perplexity's decider at its
+	// /v1/decisions on the same key (#9634)
+	if p.Decide == "" {
+		p.Decide = p.nvidiaDecisions()
+	}
 	if p.Routing != Ordered && p.Routing != Rotate && p.Routing != LeastUsed && p.Routing != Pace && p.Routing != Weighted && p.Routing != FreeFirst && p.Routing != Fastest && p.Routing != Drain && p.Routing != PaceDrain && !PluginRouting(p.Routing) {
 		p.Routing = ""
 	}
@@ -2738,6 +2824,11 @@ func normalize(p Provider) Provider {
 	// and a Mistral provider saved before the preset had its Responses
 	// API, where its chat completions are (mistral_responses.go)
 	p.mistralResponsesFilled()
+	// and a Bailian Token Plan provider saved before the preset had its
+	// Responses API (#9203), where its chat completions are
+	if p.Preset == "bailian-token-plan" && p.Account == nil && p.Responses == "" && strings.EqualFold(openAIBase(p.Chat), bailianTokenPlanBase) {
+		p.Responses = bailianTokenPlanBase
+	}
 	// Azure OpenAI's resource, however its endpoint was pasted, is asked
 	// on its v1 API, chat completions and Responses both (azure.go)
 	p.azureEndpoints()
@@ -2966,8 +3057,29 @@ var speaksLooked atomic.Int64
 
 // Speaks lists the protocols the vendor serves natively, preferred first.
 func (p Provider) Speaks() []Protocol {
+	// into a buffer as long as the most a provider speaks, then copied
+	// once: appended one at a time onto nothing, three protocols were
+	// three allocations (room for 1, 2, then 4), on every look of every
+	// provider of the Providers page
+	var buf [6]Protocol
+	s := p.speaksTo(buf[:0])
+	if len(s) == 0 {
+		return nil
+	}
+	return slices.Clone(s)
+}
+
+// speaksTo is Speaks appended to dst, for a caller that keeps none of it
+// past the call and passes a buffer of its own.
+func (p Provider) speaksTo(dst []Protocol) []Protocol {
 	speaksLooked.Add(1)
-	return slices.Collect(p.speaking)
+	// ranged over here, not handed to slices.AppendSeq: called through a
+	// func value there, speaking's yield went to the heap, and the
+	// caller's buffer with it
+	for pr := range p.speaking {
+		dst = append(dst, pr)
+	}
+	return dst
 }
 
 // speaking is Speaks one protocol at a time, for a look that wants only
@@ -3031,7 +3143,8 @@ func (p Provider) ResponsesFirst(model string) bool {
 // ResponsesTellsCache is a provider whose Responses API says how much of
 // the prompt its cache answered (input_tokens_details.cached_tokens) and
 // what the model reasoned, while its Chat API, served by the same cache,
-// says neither: ModelScope's API-Inference, by its preset or its host
+// says neither: ModelScope's API-Inference, by its preset or its host,
+// China's or the global site's
 // (#1578, sparrowbits: Claude Desktop, translated to Chat, read 0 of 34.9M
 // tokens from cache; Codex on Responses, 94%). A translated request goes
 // there on Responses, and an agent that asks each model on one API is
@@ -3043,7 +3156,14 @@ func (p Provider) ResponsesTellsCache() bool {
 	if p.Responses == "" || p.Chat == "" {
 		return false
 	}
-	return p.Preset == "modelscope" || HostOf(p.Responses) == "api-inference.modelscope.cn"
+	return p.Preset == "modelscope" || IsModelScopeHost(HostOf(p.Responses))
+}
+
+// IsModelScopeHost is ModelScope's API-Inference host, China's
+// (modelscope.cn) or the global site's (modelscope.ai), which serve the
+// same API.
+func IsModelScopeHost(h string) bool {
+	return h == "api-inference.modelscope.cn" || h == "api-inference.modelscope.ai"
 }
 
 // MessagesFirst: a Claude model where the provider has Anthropic's Messages
@@ -3146,6 +3266,23 @@ func (p Provider) Host() string {
 	if p.Account != nil && p.Account.moved {
 		return p.Account.wasHost // not plugin://<id>
 	}
+	// a provider added by its address: the first of its saved URLs is
+	// the host, as speaking would find it, without each protocol's base
+	// built to get there. What Base cuts off a URL (a trailing slash,
+	// /chat/completions, /v1/messages) is after the host, and Base is ""
+	// only for a URL that is "". The Providers page asks this several
+	// times for each model (IsBedrock, IsOpenCode), and the walk was 6%
+	// of a poll.
+	if p.Account == nil && !p.IsVertex() {
+		switch {
+		case p.Chat != "":
+			return HostOf(p.Chat)
+		case p.Responses != "" && !p.mistralResponsesHeld():
+			return HostOf(p.Responses)
+		case p.Anthropic != "":
+			return HostOf(p.Anthropic)
+		}
+	}
 	for pr := range p.speaking {
 		if h, ok := p.baseHost(pr); ok {
 			return h
@@ -3223,11 +3360,14 @@ func openCodeAt(h string) bool {
 // Responses first. What only the runtime does (no list of models) is the
 // preset's; what only Mantle does is IsBedrockMantle's.
 func (p Provider) IsBedrock() bool {
-	if p.Preset == "bedrock" || p.IsBedrockMantle() {
+	if p.Preset == "bedrock" || p.Preset == "bedrock-mantle" {
 		return true
 	}
+	// the host once: IsBedrockMantle's and the runtime's are the same
+	// one, and Host walks every protocol's base (the providers' page asks
+	// this several times for each model)
 	h := p.Host()
-	return strings.HasPrefix(h, "bedrock-runtime.") && strings.HasSuffix(h, ".amazonaws.com")
+	return mantleHost(h) || strings.HasPrefix(h, "bedrock-runtime.") && strings.HasSuffix(h, ".amazonaws.com")
 }
 
 // IsBedrockMantle reports whether the provider is Amazon Bedrock's Mantle

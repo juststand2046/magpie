@@ -36,10 +36,11 @@ type (
 )
 
 var (
-	usageState   = usageapi.PageIn
-	ledgerPage   = usageapi.LedgerPage
-	periodOf     = usageapi.PeriodOf
-	ledgerFilter = usageapi.FilterIn
+	usageState    = usageapi.PageIn
+	usageStateAll = usageapi.PageAllIn
+	ledgerPage    = usageapi.LedgerPage
+	periodOf      = usageapi.PeriodOf
+	ledgerFilter  = usageapi.FilterIn
 )
 
 func init() {
@@ -207,7 +208,12 @@ func usageUnread(rw http.ResponseWriter, err error) bool {
 func usageRoutes(mux *http.ServeMux, w Windows) {
 	mux.HandleFunc("GET /api/usage", coldTurn(func(rw http.ResponseWriter, r *http.Request) {
 		// the days and hours of the reader's zone, which the page names
-		writeJSON(rw, usageState(periodOf(r.URL.Query().Get("period")), usageapi.ZoneOf(r)))
+		p, zone := periodOf(r.URL.Query().Get("period")), usageapi.ZoneOf(r)
+		if r.URL.Query().Get("via") == "all" {
+			writeJSON(rw, usageStateAll(p, zone))
+			return
+		}
+		writeJSON(rw, usageState(p, zone))
 	}))
 	// the providers a deleted one's calls can be merged into: those there
 	// are now and shown, by name
@@ -314,6 +320,16 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 			return
 		}
 		writeJSON(rw, h)
+	}))
+	// the year in review (0x0717_ on X): ?year= (this one when none), of
+	// every call the page counts, read on this computer and sent nowhere
+	mux.HandleFunc("GET /api/usage/recap", coldTurn(func(rw http.ResponseWriter, r *http.Request) {
+		year, _ := strconv.Atoi(r.URL.Query().Get("year"))
+		rc, err := usageapi.RecapOf(r.Context(), year, usageapi.ZoneOf(r))
+		if usageUnread(rw, err) {
+			return
+		}
+		writeJSON(rw, rc)
 	}))
 	// what was said in one request, read from the agent's session file when the
 	// row is opened, between two times (the call's own, or a gateway request's
@@ -429,6 +445,9 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		// and which models each of the rest counts, when not every one,
 		// for a Routing seat to show only its model's (chen on Discord)
 		qs = provider.WithModelScope(qs)
+		// and which windows a usage cap counts, for key-plan rows on the
+		// Providers page (#10768) and credit-cap notices
+		qs = provider.WithCappedList(qs)
 		// and which of the rest the menu bar can show, by kind, for
 		// Settings to pick among (settings.TrayWindows)
 		qs = withTrayKinds(qs)
@@ -438,6 +457,17 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 			rw.Header().Set("X-Magpie-Reading", "1")
 		}
 		writeJSON(rw, qs)
+	})
+	// The spend caps set on API keys and the providers' budgets, what
+	// magpie counted spent of each and when it renews, for the tray
+	// panel's Allowances tab and Settings' menu bar picks (Goodwu on
+	// Discord); only the ones set, and no vendor is asked.
+	mux.HandleFunc("GET /api/usage/spendcaps", func(rw http.ResponseWriter, r *http.Request) {
+		caps := spendCaps(time.Now(), nil)
+		if caps == nil {
+			caps = []spendCap{}
+		}
+		writeJSON(rw, caps)
 	})
 	// One card read again, from its refresh button (#840): ?provider= and,
 	// of a card with several accounts, &user=; the others are left as they
@@ -451,7 +481,7 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		provider.RefreshUsage(ctx, id, r.URL.Query().Get("user"))
-		writeJSON(rw, withTrayKinds(provider.WithModelScope(provider.WithAccountsOff(provider.WithModelsOff(provider.WithHeldWindows(provider.WithWindowPeriods(provider.WithWindowStarts(usage.WithWindowHolds(provider.InProviderOrder(provider.WithCheckins(provider.Quotas(ctx))), usage.Clock()), usage.Clock())), usage.Clock()))))))
+		writeJSON(rw, withTrayKinds(provider.WithCappedList(provider.WithModelScope(provider.WithAccountsOff(provider.WithModelsOff(provider.WithHeldWindows(provider.WithWindowPeriods(provider.WithWindowStarts(usage.WithWindowHolds(provider.InProviderOrder(provider.WithCheckins(provider.Quotas(ctx))), usage.Clock()), usage.Clock())), usage.Clock())))))))
 	})
 	// WorkBuddy's daily check-in pressed now, from the Usage card, for
 	// each account not in yet today, as `magpie accounts checkin` does; the
@@ -628,11 +658,18 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 }
 
 // trafficJSON is the gateway's bytes so far (gateway.Traffic) with its
-// requests in flight; all left out when this process serves no gateway.
+// requests in flight and when the bytes were read (sampled_ms); all left
+// out when this process serves no gateway.
 type trafficJSON struct {
 	*gateway.Traffic
-	Requests *int `json:"requests,omitempty"`
+	Requests  *int  `json:"requests,omitempty"`
+	SampledMS int64 `json:"sampled_ms,omitempty"`
 }
+
+// trafficEpoch anchors sampled_ms: Unix milliseconds that move on the
+// monotonic clock, so a wall clock set back or forward between two
+// readings doesn't skew the rate the page works out from them (#8785).
+var trafficEpoch = time.Now()
 
 // trafficNow is what /api/usage/traffic answers.
 func trafficNow() trafficJSON {
@@ -640,8 +677,10 @@ func trafficNow() trafficJSON {
 	if gw == nil {
 		return trafficJSON{}
 	}
-	t, n := gw.Traffic(), gw.Busy().Requests
-	return trafficJSON{Traffic: &t, Requests: &n}
+	t := gw.Traffic()
+	at := trafficEpoch.UnixMilli() + time.Since(trafficEpoch).Milliseconds()
+	n := gw.Busy().Requests
+	return trafficJSON{Traffic: &t, Requests: &n, SampledMS: at}
 }
 
 // runPluginAction is a plugin card's action pressed (a test's stand-in

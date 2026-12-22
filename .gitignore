@@ -3,6 +3,7 @@
 /magpie.app/
 /dist/
 /magpie-dev
+/magpie-dev.exe
 /rsrc_windows_*.syso
 /magpie-dev-backend
 /magpie-dev.new
@@ -11,6 +12,7 @@
 /internal/*/*.json.gz
 /.overlay/
 /.leandeps/
+/.run/
 /internal/conptypair/amd64/
 /internal/conptypair/arm64/
 /.amp/portals/*

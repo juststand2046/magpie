@@ -731,6 +731,13 @@ func claudeSameModel(a, b string) bool {
 	return strings.EqualFold(strings.TrimSuffix(ma, "[1m]"), strings.TrimSuffix(mb, "[1m]"))
 }
 
+// claudeModelKey normalizes a Claude picker model ID into an O(1) dedup key
+// matching claudeSameModel (ignoring fixed effort suffix, [1m], and case).
+func claudeModelKey(m string) string {
+	base, _ := tierAt(m)
+	return strings.ToLower(strings.TrimSuffix(base, "[1m]"))
+}
+
 // A tier (and the subagents' model) may run at an effort of its own (#536):
 // the model it is on, as Claude Code is given it, is "<model>:<level>"
 // (before a [1m] mark, which Claude Code takes off), and magpie's gateway
@@ -1415,7 +1422,7 @@ func claudeIn(at place) *Agent {
 		// changed /model (love1sbug on X). Its description is what the
 		// label doesn't say (pickerNote).
 		labels := listLabels("claude")
-		rows := []any{}
+		rows := []map[string]any{}
 		via := viaMagpieShared(at.list("claude"), "")
 		alike := map[string]int{}
 		for _, o := range via {
@@ -1451,31 +1458,32 @@ func claudeIn(at place) *Agent {
 		// Keep user-owned rows, replace only magpie-owned rows, and avoid
 		// adding a magpie row for a model the user already listed.
 		merged := make([]json.RawMessage, 0, len(existingRows)+len(rows))
+		seen := make(map[string]struct{}, len(existingRows)+len(rows))
 		for _, row := range existingRows {
 			if !claudePickerMagpieRow(row) {
 				merged = append(merged, row)
+				var old struct {
+					Model string `json:"model"`
+				}
+				if json.Unmarshal(row, &old) == nil && old.Model != "" {
+					seen[claudeModelKey(old.Model)] = struct{}{}
+				}
 			}
 		}
 		for _, row := range rows {
+			model, _ := row["model"].(string)
+			if model != "" {
+				key := claudeModelKey(model)
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+			}
 			raw, err := json.Marshal(row)
 			if err != nil {
 				return err
 			}
-			var option struct {
-				Model string `json:"model"`
-			}
-			if err := json.Unmarshal(raw, &option); err != nil {
-				return err
-			}
-			duplicate := slices.ContainsFunc(merged, func(existing json.RawMessage) bool {
-				var old struct {
-					Model string `json:"model"`
-				}
-				return json.Unmarshal(existing, &old) == nil && old.Model != "" && claudeSameModel(old.Model, option.Model)
-			})
-			if !duplicate {
-				merged = append(merged, raw)
-			}
+			merged = append(merged, raw)
 		}
 		picker["options"], err = json.Marshal(merged)
 		if err != nil {
@@ -1788,10 +1796,13 @@ func claudeIn(at place) *Agent {
 			if s.CompactAt == 0 && typed {
 				return -1
 			}
-			// a model Desktop lists by its 1M id alone, which the user asked
-			// for with Only each model's largest window, runs to that 1M:
-			// held to the working window, Desktop's 1M entry compacted at
-			// 272K (henglu486729 on X). A threshold they typed still wins
+			// a model of 1M or more runs to that 1M: Desktop offers it by its
+			// 1M entry (magpie's own "[1m]" id under Only each model's
+			// largest window, else Desktop's, which Use 1M wherever it's
+			// available, seeded on, shows alone) and says "1M context
+			// window". Held to the working window, that entry compacted and
+			// showed at 272K (henglu486729 on X; an auto glm-5.4 group of
+			// WorkBuddy's 1M, Grandly4604 on X). A threshold typed wins
 			if s.CompactAt == 0 && listed1M {
 				return -1
 			}
@@ -1814,7 +1825,7 @@ func claudeIn(at place) *Agent {
 			for _, e := range shown {
 				for _, id := range append([]string{gateway.DesktopID(e)}, again[e.ID]...) {
 					long := gateway.DesktopListed1M(e)
-					b := claudeBudget{id: id, window: e.Context, long: long, compact: work(e.ID, long && e.Context >= claudeLong, e.WindowSet || provider.WindowTyped(e.ID)), behaves: behaves[id] != ""}
+					b := claudeBudget{id: id, window: e.Context, long: long, compact: work(e.ID, e.Context >= claudeLong, e.WindowSet || provider.WindowTyped(e.ID)), behaves: behaves[id] != ""}
 					switch {
 					case claudeName(id) == "":
 						models = append(models, b)

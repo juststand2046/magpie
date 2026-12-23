@@ -105,9 +105,10 @@ const providerUsage = `usage:
                                           errors=pass sends the agent its errors as the vendor sent them:
                                           asked once, nothing read into them, no other provider tried;
                                           errors=magpie, the default, has magpie handle them
+                                          stream=only always asks the vendor streamed, gathering SSE into
+                                          JSON when a client sends stream:false (for stream-only relays);
                                           stream=off asks the vendor for every reply whole, for a relay
-                                          whose streams hang; magpie streams it to an agent that asked
-                                          for a stream; stream=on, the default, asks replies streamed
+                                          whose streams hang; stream=on, the default, follows the request
   magpie provider key <id> <key|->        change the API key (- or --stdin reads it from stdin, out of the shell's history)
   magpie provider keys <id> [add [key…|-]]   print every key, one a line, or add keys (as words,
                                           or one a line on stdin), to carry them to another magpie
@@ -149,10 +150,12 @@ const providerUsage = `usage:
                                           how much an API key may spend, in USD as the Usage page prices its calls,
                                           a day (the default), a month or in all from now: at it, routing takes the
                                           key for used up and goes on to the other keys and the fallbacks
-  magpie provider budget <id> [day|week|month <amount>|off]
+  magpie provider budget <id> [day|week|month <amount>|<n> tokens [--cache-reads]|tokens off|off]
                                           how much a provider of API keys may spend a day, a week or a month, every
-                                          key and model together, in USD (or ¥) as the Usage page prices its calls:
-                                          at one, routing skips the provider until that period renews
+                                          key and model together, in USD (or ¥) as the Usage page prices its calls,
+                                          or how many tokens it may use (100m tokens: uncached input, output and
+                                          cache writes; --cache-reads counts cache reads too), whoever asks: at one,
+                                          routing skips the provider until that period renews
   magpie provider key-rate <id> [key [rate|default | factor <f>|default]]
                                           the price rate one API key bills at against the official price, as a relay
                                           bills its key groups apart (e.g. 0.5): the Usage page counts that key's calls
@@ -277,9 +280,9 @@ const providerUsage = `usage:
                                     and web.run's /alpha/search: those go to it as sent, not through magpie's search)
        magpie provider add lmstudio address=http://192.168.1.5:1234
        magpie provider set lmstudio address=192.168.1.5:1234
-                                   (Ollama, LM Studio, oMLX, MLX-Serve, llama.cpp, GPUStack or Strata on another port
-                                    or computer: each of its URLs moves there, keeping its path; address= alone puts it
-                                    back at the default)
+                                   (Ollama, LM Studio, oMLX, MLX-Serve, llama.cpp, GPUStack, Strata or Magnitude on
+                                    another port or computer: each of its URLs moves there, keeping its path; address=
+                                    alone puts it back at the default)
        magpie provider set ollama unmasked=yes
                                    (Settings' redaction leaves its requests as written, at any address: your call,
                                     so mind a relay that passes them on to a vendor; a subscription or a plugin's
@@ -601,8 +604,9 @@ func notExposed(p provider.Provider) ([]string, string) {
 	why := "not picked"
 	if !p.Picking() && p.BestInFamily {
 		why = "best in family: an older one of its family"
-		// a family past the first 24 is left out whole (#9871)
-		if len(shown) >= 24 && len(catalog.BestInFamily(p.Available())) > len(shown) {
+		// a family past the first 48 is left out whole (#9871,
+		// provider's bestMany)
+		if len(shown) >= 48 && len(catalog.BestInFamily(p.Available())) > len(shown) {
 			why += fmt.Sprintf(", or past the first %d", len(shown))
 		}
 	} else if !p.Picking() && p.FreeOnly {
@@ -1282,6 +1286,11 @@ func showProviderAsking(p provider.Provider, ask bool) error {
 	if p.PassesErrors() {
 		kv("errors", "pass"+muted.Render("  sent to the agent as the vendor sent them, asked once"))
 	}
+	if p.AsksWhole() {
+		kv("stream", "off"+muted.Render("  replies asked whole and streamed to the agent"))
+	} else if p.AsksStreamOnly() {
+		kv("stream", "only"+muted.Render("  non-streaming requests asked streamed and gathered into JSON"))
+	}
 	if p.MagpieUserAgent {
 		kv("user-agent", "magpie's"+muted.Render("  not the one the agent gave"))
 	}
@@ -1784,21 +1793,25 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 			}
 			p.PassErrors = on
 		case "stream":
-			// off: every reply asked whole, streamed to the agent by
-			// magpie, for a relay whose streams hang (Jacknam23118929 on
-			// X); on: asked streamed, the default
-			var off bool
+			// only: always ask upstream streamed and gather SSE into JSON
+			// for non-streaming requests (#10980, okerivy); off: every
+			// reply asked whole and streamed to the agent (Jacknam23118929
+			// on X); on/default: follow the request
+			var off, only bool
 			switch strings.ToLower(v) {
 			case "off", "whole", "no":
 				off = true
+			case "only", "stream-only", "always":
+				only = true
 			case "on", "default", "yes":
 			default:
-				return fmt.Errorf("stream=on|off, not %q", v)
+				return fmt.Errorf("stream=on|only|off, not %q", v)
 			}
-			if off && !p.TakesStreamOff() {
+			if (off || only) && !p.TakesStreamOff() {
 				return fmt.Errorf("%s isn't a provider with an API key; stream= is for one", p.Name)
 			}
 			p.StreamOff = off
+			p.StreamOnly = only
 		case "user-agent", "ua":
 			// agent, the default: a request goes with the User-Agent the
 			// agent that sent it gave (#1851); magpie: magpie's own. A

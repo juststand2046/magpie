@@ -300,13 +300,16 @@ func (s *Server) serveDecideTries(w http.ResponseWriter, r *http.Request, body [
 		errMsg, fail := "", ""
 		var rest *Rest
 		if status >= 300 {
-			errMsg = provider.APIError(b, fmt.Sprintf("%d %s", status, http.StatusText(status)))
+			errMsg = c.p.MaskError(provider.APIError(b, fmt.Sprintf("%d %s", status, http.StatusText(status))))
 		}
 		if status >= 400 {
 			fail, rest = s.decideFailed(c, status, header, b)
-			// WorkBuddy's 400 11133 is its model's moment (wbModelState):
-			// the next one is asked, and nobody rests (decideFailed)
-			if !last && (retryableOn(c.p, status, b) || wbModelState(c.p, status, b)) {
+			// WorkBuddy's 400 11133 is its model's moment (wbModelState),
+			// and a safety filter's refusal the content's at that vendor
+			// (policyRefusal, #11111), as a chat's group reads it: the
+			// next one is asked, and nobody rests (decideFailed)
+			_, refused := policyRefusal(provider.Unechoed(b))
+			if !last && (retryableOn(c.p, status, b) || wbModelState(c.p, status, b) || refused) {
 				tried(status, errMsg, fail, rest, used)
 				skipped = append(skipped, fmt.Sprintf("%s: %s", c.label(), errMsg))
 				continue

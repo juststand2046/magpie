@@ -11,6 +11,7 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -128,7 +129,8 @@ const groupUsage = `usage:
            with routing order they are tried top first (codex/gpt-6-astra#work codex/gpt-6-astra#home)
            provider/model[:effort]:fast sends the member in its vendor's fast mode: priority processing on a
            ChatGPT account (Codex's Fast) or an OpenAI key, Cursor's -fast model, Claude's fast mode on an
-           Anthropic key for Opus 4.8 and 5; a model without one is refused (codex/gpt-6.1-sol:high:fast)
+           Anthropic key or a Claude subscription for Opus 5, 5.5 and Fable 5.2; a model without one is
+           refused (codex/gpt-6.1-sol:high:fast)
            a pattern puts in every model it matches, as magpie models lists them now and later: a glob, where
            * is any run of characters, / too, over the provider/model id in any case (openrouter/*:free,
            *-free, opencode-zen/*), or re:<regexp> matching the whole id, in any case too (re:openrouter/.*:(free|beta));
@@ -351,8 +353,17 @@ func memberResolver(keep []string) func(string) (string, error) {
 		}
 		if model, effort := provider.MemberEffort(id); effort != "" {
 			// a model at an effort of its own: the model as any other is
-			if provider.IsGroupRef(model) {
-				return "", fmt.Errorf("%s is a group: its models reason as it says, so it takes no :%s", model, effort)
+			if provider.IsGroupRef(provider.CanonicalRef(model)) {
+				// a group in the group at a level of its own (tmr11235 on
+				// X): SaveGroup keeps the level beside it (GroupEfforts)
+				if strings.Contains(effort, "+") {
+					return "", fmt.Errorf("%s is a group: it reasons at one level of its own or as it says, not among several (:%s)", model, effort)
+				}
+				g, err := resolve(model)
+				if err != nil {
+					return "", err
+				}
+				return provider.WithMemberEffort(g, effort), nil
 			}
 			m, err := resolve(model)
 			if err != nil {
@@ -516,6 +527,7 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 			g.Members, err = members(v)
 			g.Match, g.Matched = patterns, nil
 			g.Fast, g.Ultra = nil, nil // the list as typed: :fast on those sent fast
+			g.GroupEfforts = nil       // and :<level> on a group in it set at one
 		case "models+", "members+", "model+":
 			var add []string
 			if add, err = members(v); err == nil {
@@ -1189,8 +1201,12 @@ func memberAccountName(pid, acct string) string {
 }
 
 // typedMember is the group's member as it is typed: with :fast after it
-// when the group sends it fast.
+// when the group sends it fast, and a group in it with the level it is
+// set at (GroupEfforts).
 func typedMember(g provider.Group, id string) string {
+	if l := g.GroupEffort(id); l != "" {
+		return provider.WithMemberEffort(id, l)
+	}
 	if g.IsFast(id) {
 		base, acct := provider.MemberAccount(id)
 		return provider.WithMemberAccount(base+":"+provider.FastWord, acct)
@@ -1214,7 +1230,9 @@ func catalogByID() map[string]provider.Entry {
 // deepseek-agents/DeepSeek-V4-Pro read "not served"). A member its
 // provider serves without listing (codex/codex-auto-review, or a model
 // typed for a provider with no picks and no fetched list) falls back to
-// provider.ResolveRoute, as the gateway and Routing page do (#10276).
+// provider.ResolveRoute, as the gateway and Routing page do (#10276). One
+// made for an API that is no chat (an embedding model) is in no list, and
+// is the one that API's route sends the group to (gateway.MediaMember).
 func servedEntry(names map[string]provider.Entry, model string) (provider.Entry, bool) {
 	if e, ok := names[model]; ok {
 		return e, true
@@ -1231,6 +1249,9 @@ func servedEntry(names map[string]provider.Entry, model string) (provider.Entry,
 		return e, ok
 	}
 	if p, m, ok := provider.ResolveRoute(model); ok {
+		return provider.Entry{ID: p.ID + "/" + m, Provider: &p, Model: m, Name: m}, true
+	}
+	if p, m, _, ok := gateway.MediaMember(model); ok {
 		return provider.Entry{ID: p.ID + "/" + m, Provider: &p, Model: m, Name: m}, true
 	}
 	return provider.Entry{}, false

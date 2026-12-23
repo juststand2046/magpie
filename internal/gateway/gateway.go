@@ -1196,6 +1196,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		// and signs Codex and Claude Code in to their next account when the
 		// one they are on is spent
 		bg.Go("provider.KeepOnAnAccountWithRoom", func() { provider.KeepOnAnAccountWithRoom(ctx) })
+		bg.Go("provider.KeepCodexContinuing", func() { provider.KeepCodexContinuing(ctx) })
 		// and has the Codex app read its provider again as magpie becomes it
 		// for a used-up ChatGPT account, and after (its Send greys otherwise)
 		bg.Go("provider.KeepCodexAppOnItsProvider", func() { provider.KeepCodexAppOnItsProvider(ctx, s.CodexBusy) })
@@ -1391,15 +1392,29 @@ func (s *Server) artifactAPIRoutes(mux interface {
 	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"live", s.artifactLive)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"publish", s.artifactPublish)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"meta", s.artifactMeta)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"search", s.artifactSearch)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"upload", s.artifactUpload)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"assets", s.artifactAssets)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"sample", s.artifactSample)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"comments", s.artifactComments)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"comment-image", s.artifactCommentImageUpload)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"comment-image/{img}", s.artifactCommentImage)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"tts", s.artifactTTS)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"dictation", s.artifactDictation)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"mcp", s.artifactMCP)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"files", s.artifactFiles)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"reads", s.artifactReads)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"reads/events", s.artifactReadsEvents)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"session", s.artifactSession)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"session/events", s.artifactSessionEvents)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"endpoints", s.artifactEndpoints)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"server", s.artifactServer)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"server/events", s.artifactServerEvents)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"call", s.artifactCall)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"desktop", s.artifactDesktop)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"desktop/events", s.artifactDesktopEvents)
 	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"shell", s.artifactShellEvents)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"shell", s.artifactShellAction)
 }
 
 // routes are the client APIs, each by its pattern: readOnlyGuard reads
@@ -1452,6 +1467,7 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("POST "+provider.RemoteRefreshPath, s.quotaCardsRefresh)
 	mux.HandleFunc("POST "+provider.RemoteCodexResetPath, s.codexReset)
 	mux.HandleFunc("GET /v1/magpie/route", s.sessionRoute)
+	mux.HandleFunc("GET "+provider.RemotePlanPath, s.remotePlan)
 	mux.HandleFunc("GET "+StatuslinePath, s.statusline)
 	mux.HandleFunc("POST "+StatuslinePath, s.statusline)
 	mux.HandleFunc("GET /v1/magpie/trace", s.gatewayTrace)
@@ -1576,6 +1592,7 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc(MailboxMCPPath, s.mailboxMCP)
 	mux.HandleFunc(ArtifactsMCPPath, s.artifactsMCP)
 	// an artifact's page and files, in a sandbox of their own (artifacts_mcp.go)
+	mux.HandleFunc("GET "+ArtifactLibsPath+"{name}", s.artifactLib)
 	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}", s.artifactPage)
 	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/{path...}", s.artifactPage)
 	s.artifactAPIRoutes(mux)
@@ -1625,7 +1642,7 @@ var catalogSize stamped[struct{}, int]
 
 func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"name": "magpie", "version": Version, "models": catalogSize.get(struct{}{}, func() int { return len(provider.Catalog()) }), "window": Window,
-		"apis": []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/systemone", "/v1beta/models/{model}:generateContent", interactionsPath, interactionsQuotaPath, "/v1/images/generations", "/v1/images/edits", "/v1/videos", NativePath + "{provider}/{path}", "/v1/embeddings", "/v1/rerank", "/v1/decisions", "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech", "/v1/realtime", "/v1/magpie/quotas", "/v1/magpie/quotas/history", AccountsPath, "/v1/magpie/usage", "/v1/magpie/usage/requests", "/v1/magpie/route", StatuslinePath, "/v1/magpie/trace", OwnMCPPath, SearchMCPPath, VisionMCPPath, MemoryMCPPath, SessionsMCPPath, SettingsMCPPath, MailboxMCPPath, ArtifactsMCPPath, ImageMCPPath, BrowserMCPPath, ToolsMCPPath, HubMCPAll, HubMCPPath + "{agent}"}}
+		"apis": []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/systemone", "/v1beta/models/{model}:generateContent", interactionsPath, interactionsQuotaPath, "/v1/images/generations", "/v1/images/edits", "/v1/videos", NativePath + "{provider}/{path}", "/v1/embeddings", "/v1/rerank", "/v1/decisions", "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech", "/v1/realtime", "/v1/magpie/quotas", "/v1/magpie/quotas/history", AccountsPath, "/v1/magpie/usage", "/v1/magpie/usage/requests", "/v1/magpie/route", provider.RemotePlanPath, StatuslinePath, "/v1/magpie/trace", OwnMCPPath, SearchMCPPath, VisionMCPPath, MemoryMCPPath, SessionsMCPPath, SettingsMCPPath, MailboxMCPPath, ArtifactsMCPPath, ImageMCPPath, BrowserMCPPath, ToolsMCPPath, HubMCPAll, HubMCPPath + "{agent}"}}
 	// whether this is the magpie that asked (selfproof.go): told to anyone,
 	// as it proves nothing to one without the secret
 	if n := r.URL.Query().Get(SelfParam); n != "" && len(n) <= 128 {
@@ -1956,6 +1973,11 @@ func modelObject(e provider.Entry) map[string]any {
 	m := map[string]any{"id": e.ID, "object": "model", "type": "model", "created": 0, "created_at": "2025-01-01T00:00:00Z",
 		"owned_by": e.Provider.ID, "display_name": e.PlainName(), "reasoning": e.Thinks(), "supported_reasoning_levels": levels,
 		"reasoning_levels": flat}
+	// a routing group's description, the user's note on it (asterwyx on
+	// X); a caller the gateway is shared with has none (notesUntold)
+	if e.Note != "" {
+		m["description"] = e.Note
+	}
 	// the window, as the names clients read it by: a group's context
 	// (magpie group set … context=) included
 	if e.Context > 0 {
@@ -2559,7 +2581,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	if chat {
 		shown := catalogFor(r)
 		if agent := agentOf(r); agent == "claude-desktop" {
-			data = desktopModels(shown, desktopKnowsMythos(r.Header.Get("User-Agent")))
+			data = desktopModels(shown, desktopKnowsMythos(r.Header.Get("User-Agent")), !listTrimmed(r))
 			data = append(data, DesktopTierRows(shown, data)...)
 		} else if agent == ScienceID {
 			data = scienceModels(shown)
@@ -2652,7 +2674,12 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			// these fields (cursorLocalModel), Grok Build's agent host
 			// on its own key too (#8838)
 			cursorRuntime := cursorUA(r.Header.Get("User-Agent"))
+			asker := callerOf(r).selves
 			for i, e := range rows {
+				if magpie && listedBack(e, membersOf, asker) {
+					// it would go back to the magpie asking (remote_loop.go)
+					continue
+				}
 				m := rs.row(e, labels[i])
 				id, bare := ids[i]
 				if bare {
@@ -2757,7 +2784,11 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			deciders[i].Name = cmp.Or(deciders[i].Name, deciders[i].Model)
 		}
 		labels := provider.LabelsFor(agentOf(r), deciders)
+		asker := callerOf(r).selves
 		for i, e := range deciders {
+			if listedBack(e, nil, asker) {
+				continue
+			}
 			m := modelObject(e)
 			m["kind"], m["magpie_label"] = "decision", labels[i]
 			m["native_endpoints"] = []string{"/v1/systemone"}
@@ -2766,6 +2797,9 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			data = append(data, m)
 		}
 	}
+	// each named as it is shown, for clients that read name
+	// (models_named.go)
+	namedAsShown(data...)
 	// a caller the gateway is shared with is told each in the fields
 	// clients read alone (models_told.go)
 	toldModels(r, data...)
@@ -2807,6 +2841,7 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 				// by the alias it asked by, which it keeps what it reads
 				// under
 				o := scienceObject(e, provider.LabelsFor(ScienceID, []provider.Entry{e})[0])
+				namedAsShown(o)
 				toldModels(r, o)
 				writeJSON(w, 200, o)
 				return
@@ -2815,6 +2850,7 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 			if name, ok := access.Caller(r.Context()).AliasOf(e.ID); ok {
 				o["id"] = name
 			}
+			namedAsShown(o)
 			toldModels(r, o)
 			writeJSON(w, 200, o)
 			return
@@ -2824,6 +2860,7 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 	if provider.BareModelIDs() {
 		if e, ok := provider.BareEntry(shown, id); ok {
 			o := pricedModelObject(r, e)
+			namedAsShown(o)
 			toldModels(r, o)
 			writeJSON(w, 200, o)
 			return
@@ -2834,6 +2871,7 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 	// that looks a model up by the id it was given found none and took
 	// it for gone (hanzai on Discord)
 	if o, ok := otherKindModel(r, id); ok {
+		namedAsShown(o)
 		toldModels(r, o)
 		writeJSON(w, 200, o)
 		return
@@ -4149,6 +4187,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// one for every group the request goes through
 		ask = s.askWaited(r.Context())
 	}
+	// the conversation a refusal is kept for (refusedConvs), hashed
+	// only when some conversation was refused: the rules read it, routing
+	// passes over who refused it, and a refusal is noted under it
+	refusedBody := body
+	refusedKey := sync.OnceValue(func() string { return refusedKeyOf(r.Header, refusedBody) })
 	if isGroup && slices.ContainsFunc(ms, func(m provider.Member) bool {
 		return g.Ruled() || slices.ContainsFunc(m.Via, provider.Group.Ruled)
 	}) {
@@ -4157,6 +4200,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			ruleReq.subagent = subOf(r.Header) != "" ||
 				(agent == "codex" || fromCodex(r.Header)) && usage.PurposeOf(call.Kind) == "kind:collab_spawn"
 			ruleReq.sessioned = sessionNamed(r.Header)
+			ruleReq.refused = anyRefused() && len(refusedIn(refusedKey())) > 0
 		}
 	}
 	if ruleReq != nil && g.Ruled() {
@@ -4356,6 +4400,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// the speed the user gave the model in its Model settings, for
 			// every agent that has no pick of its own for it
 			fastPick(cands, pl, p.ID, model, tier == "ultrafast")
+		}
+	}
+	if selves := callerOf(r).selves; len(selves) > 0 {
+		// passed on from another magpie: never back to one it came
+		// through, a member found from it in a group here (@eachg0 on X,
+		// remote_loop.go)
+		had := len(cands) > 0
+		var left bool
+		if cands, pl, left = notBack(cands, pl, selves); left && had && len(cands) == 0 && len(pl.held) == 0 && len(pl.capped) == 0 {
+			call.Status, call.Error = http.StatusLoopDetected, "every way goes back to a magpie it came through"
+			writeError(w, from, http.StatusLoopDetected, cameBackError)
+			turnedAway()
+			return
 		}
 	}
 	agentPick := provider.AgentEffort(agent)
@@ -4623,7 +4680,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		if hit != nil {
 			picked = hit.Pick
 		}
-		nested, nestedAt, cands, pl = s.nestedRules(ruleAt, ruleReq, ruleAgent, ask, ruled, cands, pl, aff, picked)
+		// a group in it the turn is moved into part way through decides
+		// then, when this group saw the turn begin (ruleIn)
+		nested, nestedAt, cands, pl = s.nestedRules(ruleAt, ruleReq, ruleAgent, ask, ruled, cands, pl, aff, picked, hit != nil && !hit.Waits)
+	}
+	if anyRefused() {
+		// who refused this conversation before goes after the others,
+		// the rule's pick too: its words are still in it (refusedConvs)
+		if by := refusedIn(refusedKey()); len(by) > 0 {
+			var moved bool
+			cands, pl, moved = passRefused(cands, pl, by, wiresOf(r.Context()))
+			if moved && aff.Kept {
+				aff.Kept, aff.Why = false, "refused"
+			}
+		}
 	}
 	// the effort a group's decision model picked for the turn: the
 	// outermost group's that did
@@ -5159,6 +5229,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// its vendor said it doesn't serve the model, and its rest
 			// isn't over: skip while another candidate is left
 			skipped = append(skipped, c.label()+": model not served, resting")
+			continue
+		}
+		if i < len(cands)-1 && creditResting(c) {
+			// an account out of its credit, its rest not over nor asked
+			// again by a reading (accountCredit): skip while another
+			// candidate is left, whatever it rests for. Asked as the one
+			// back soonest, a WorkBuddy account out of its package was
+			// refused again on each request its group's other member
+			// failed (FarSignalX on X). The last one left is answered
+			// from its rest (quotaHeld)
+			skipped = append(skipped, c.label()+": out of credit, resting")
 			continue
 		}
 		if by := accountSkipped(r.Context(), c.p, c.model); by != "" {
@@ -5759,9 +5840,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 		}
 		// Codex's Persistent mode, which a group offers for the member
-		// that has it, at its top level to a member that hasn't
+		// that has it, at its top level to a member that hasn't, and at
+		// the top of the levels the user named on the group to any
 		if isGroup {
-			attemptBody = persistentFor(from, attemptBody, c.p.Efforts(c.model))
+			attemptBody = persistentFor(from, attemptBody, c.p.Efforts(c.model), levels)
 		}
 		// a member sent fast is, in its vendor's words, where its model
 		// has a fast mode; else it goes as the agent asked
@@ -6309,6 +6391,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// stream's error; logged apart from the vendor's own errors
 			call.Status, call.Error, call.Usage.ErrType = hw.status, c.p.Name+": "+hw.looped, loopErrType
 		}
+		call.Error = c.p.MaskError(call.Error)
 		if wentAt = sent; at.set {
 			wentAt = at.effort
 		}
@@ -6782,6 +6865,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 		if hw.failed() && hw.refused {
 			refusals++
+			// the conversation's later requests go to others first
+			noteConvRefused(refusedKey(), c, safeguardsAUPRefusal(hw.failMsg))
 			// the member's filter refused beside its thinking: its
 			// reasoning is held again (holdsThinking, #4512)
 			s.thoughtRefused(c)
@@ -7060,6 +7145,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			skipped = append(skipped, c.label()+": "+call.Error)
 			continue
 		}
+		if !last && hw.failed() && loopedBack(c, hw.code()) {
+			// a remote magpie the request came back to through it: that
+			// way is closed for this request, which says nothing of it,
+			// and the next is asked (remote_loop.go)
+			if other == nil {
+				other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
+			}
+			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			skipped = append(skipped, c.label()+": "+call.Error)
+			continue
+		}
 		if !last && hw.failed() && lanUnreached(c, hw.code(), hw.errBody()) {
 			// a Remote magpie on a LAN took no connection: the network's
 			// doing, not its own, so it doesn't rest; it is passed over
@@ -7074,6 +7170,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// the account's sign-in is gone, refused by Anthropic or not had
 		// by Claude Code: neither a pause nor a rest brings it back
 		signInLost := hw.failed() && failureOf(c, hw.code(), hw.errBody()) == failAuth
+		if last && signInLost && len(strictLeft) > 0 && hw.mayAskAgain() {
+			// the one a strict conversation is kept on is signed out: it
+			// can't answer the conversation however long it waits, so the
+			// others Strict left out are asked, as for a refusal, rather
+			// than the agent told its 401 at every turn (gaubeebangeel on
+			// X; signed_out.go)
+			cands, strictLeft = append(slices.Clip(cands), strictLeft...), nil
+			last = false
+		}
 		if !last && signInLost {
 			// no rest is told; it is passed over until it is signed in
 			// again (provider/claude_auth.go), and the next one is asked
@@ -8337,9 +8442,11 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 	if relay && !keep && itemsOff() {
 		relay, ownAPI = false, true
 	}
-	// and a backend that turned a request for one body away because it
-	// only streams (stream_only.go) is asked streamed, translated
-	streamOnly := (from == provider.Chat || from == provider.Responses) && !streamOf(body) && !s.fits(p.ID, streamOnlyRefused(model), from)
+	// a provider set to stream=only (StreamOnly, #10980), or a backend that
+	// turned a request for one body away because it only streams
+	// (stream_refused.go), is asked streamed, translated
+	streamOnly := !streamOf(body) && (p.AsksStreamOnly() ||
+		(from == provider.Chat || from == provider.Responses) && !s.fits(p.ID, streamOnlyRefused(model), from))
 	if relay && !keep && streamOnly {
 		relay, ownAPI = false, true
 	}
@@ -8743,6 +8850,7 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		// (thinkingNeededRefusal): that type it keeps, unless its upstream
 		// turned "enabled" away since (adaptiveNeededRefusal)
 		body = s.thinkingAsTaken(p, body)
+		body = withThinkingBudget(body)
 		// display is Claude's: pi-ai (DeepSeek Harness) asks it of every
 		// model that reasons, and Alibaba Cloud's Qwen turns it away
 		body = withoutForeignDisplay(body)
@@ -9088,6 +9196,12 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		}
 	}
 	if err := p.Sign(ctx, req, to, body); err != nil {
+		if provider.SignedOut()(p) {
+			// it couldn't be signed for, and is marked signed out by
+			// that: answered as its sign-in's refusal, for the next
+			// member to be asked at once (signed_out.go)
+			return signedOutReply(req, err.Error()), nil
+		}
 		return nil, err
 	}
 	// a request to Zen's free tier is signed as OpenCode signs it: with
@@ -9230,7 +9344,44 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		// the stream it was asked as, built from the whole reply
 		res = streamedWhole(to, res)
 	}
-	return res, nil
+	// a vendor that repeats the key it was sent in its refusal: the key
+	// masked before anything reads the refusal, so neither the agent (or
+	// a key holder on another computer) told the vendor's words, nor the
+	// usage log, nor a rest's saved words, holds it (#9733)
+	return keyUnsaid(p, res), nil
+}
+
+// keyUnsaidMax is as much of a refusal as keyUnsaid reads to mask the key
+// in: a refusal is a few KB; what is past this goes on as it came.
+const keyUnsaidMax = 1 << 20
+
+// keyUnsaid is res with the provider's key, wherever a refusal (a status
+// of 400 or more) repeats it, as provider.Mask shows it.
+func keyUnsaid(p provider.Provider, res *http.Response) *http.Response {
+	if res == nil || res.Body == nil || res.StatusCode < 400 || p.Key == "" {
+		return res
+	}
+	head, err := io.ReadAll(io.LimitReader(res.Body, keyUnsaidMax))
+	masked := head
+	if m := p.MaskError(string(head)); m != string(head) {
+		masked = []byte(m)
+	}
+	rest := res.Body
+	var tail io.Reader = rest
+	if err != nil {
+		tail = errReader{err}
+	}
+	res.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(masked), tail), rest}
+	if len(masked) != len(head) {
+		res.ContentLength = -1
+		if res.Header != nil {
+			res.Header.Del("Content-Length")
+		}
+	}
+	return res
 }
 
 // countsTokens is a path that only counts a request's tokens (Anthropic's

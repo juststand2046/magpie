@@ -1133,6 +1133,11 @@ func failureOf(c candidate, status int, body []byte) string {
 	if provider.RevokedAccount(c.p.Account) && provider.SignInRevoked(status, raw) {
 		return failAuth
 	}
+	// an account its own code marks signed out, refused (signed_out.go):
+	// its plugin, GitHub or a refused refresh said so, so no wait mends it
+	if signedOutRefused(c, status) {
+		return failAuth
+	}
 	if restrictedRefused(c.p, status, raw) {
 		return failRestricted
 	}
@@ -1290,7 +1295,24 @@ func restrictedRefused(p provider.Provider, status int, body []byte) bool {
 	if restrictedSaid(status, w) {
 		return true
 	}
-	return isWorkBuddy(p) && provider.WBRestricted(status, w) || googleSuspended(p, status, body) || claudeAccountOff(p, status, body)
+	return isWorkBuddy(p) && provider.WBRestricted(status, w) || googleSuspended(p, status, body) || claudeAccountOff(p, status, body) || siwcNotEligible(p, status, body)
+}
+
+// siwcNotEligible says OpenAI won't let p, a ChatGPT API account, share
+// its ChatGPT plan through the API (provider.SIWCNotEligible: 403
+// subscription_sharing_user_not_eligible, "The ChatGPT user is not
+// eligible for subscription sharing.", zyh6036 on X). A ruling on the
+// account, by OpenAI's plan or policy, that no model or request changes:
+// read as any 403 it rested a minute, doubling to ten, and was asked, and
+// refused, every ten minutes for good, which OpenAI says not to do. It
+// rests as ineligible until the user checks it again (disabledRest), and
+// the request goes on to the next account or member (riskRefused leaves
+// them in). Another provider's same words are its own.
+func siwcNotEligible(p provider.Provider, status int, body []byte) bool {
+	if p.Account == nil || p.Account.Agent != provider.ChatGPTAPIID {
+		return false
+	}
+	return provider.SIWCNotEligible(status, wordsOf(body))
 }
 
 // claudeOffWords are Anthropic's, and Claude Code's, words for an account
@@ -1465,7 +1487,9 @@ type Rest struct {
 	// or is rate limited again as soon as it is back), "restricted" (the
 	// vendor restricted the account: two hours, or until lifted by hand),
 	// "disabled" (the vendor disabled the account for its terms, Vendor
-	// names it: until the user acts, disabledRest),
+	// names it: until the user acts, disabledRest), "ineligible" (OpenAI
+	// won't let a ChatGPT API account share its plan, siwcNotEligible:
+	// until the user acts, disabledRest),
 	// "off" (no rest: its provider is set not to rest after an unknown
 	// failure, provider.RestCapOff), "once" (no rest: an account a
 	// provider keeps at once failed a 5xx the first time in a row, its
@@ -1597,9 +1621,28 @@ func eased(agent, user string, room func(model string) bool) {
 
 // easedAsks is whether r is a rest of user of agent that an eased reading
 // with room for its model asks again: out of quota (or a ChatGPT
-// account's credit), till a time the vendor gave.
+// account's credit), till a time the vendor gave, or another account's
+// out of its credit on creditLadder (creditAsked).
 func easedAsks(r Rest, agent, user string) bool {
-	return r.agent == agent && strings.EqualFold(r.user, user) && (r.Why == failQuota || r.Why == failCredit && agent == "codex") && (r.By == "resets" || r.By == "retry-after")
+	return r.agent == agent && strings.EqualFold(r.user, user) && ((r.Why == failQuota || r.Why == failCredit && agent == "codex") && (r.By == "resets" || r.By == "retry-after") || creditAsked(r))
+}
+
+// accountCredit says r, c's rest, is an account's out of its credit on
+// creditLadder: a subscription's or a plugin's account other than a
+// ChatGPT one, whose credit comes back with its plan (chatgptCreditRest).
+func accountCredit(c candidate, r Rest) bool {
+	a := c.p.Account
+	return a != nil && a.UsageAgent() != "codex" && ladderRest(r) && !r.there
+}
+
+// creditAsked says r is an account's rest out of its credit on
+// creditLadder (accountCredit), which a reading of the account's windows
+// finding it renewed or roomier has asked once again (askOnRenewalLocked)
+// rather than lifted: a top-up or a new package reads so, and so does a
+// window of the plan renewing while the credit is still spent, which an
+// account refused again pays for with one try, its rung kept.
+func creditAsked(r Rest) bool {
+	return r.agent != "" && r.agent != "codex" && ladderRest(r) && !r.there
 }
 
 // restarted lifts what a reading's word alone may not: the rests the
@@ -1621,6 +1664,11 @@ func liftRests(agent, user string, vendorTill bool) {
 	defer restingUntil.Unlock()
 	now := time.Now()
 	for k, r := range restingUntil.note {
+		if r.agent == agent && strings.EqualFold(r.user, user) && creditAsked(r) {
+			// asked again, not lifted (creditAsked)
+			askOnRenewalLocked(k, r, now)
+			continue
+		}
 		if r.agent != agent || !strings.EqualFold(r.user, user) || !(r.Why == failQuota || r.By == "window" || r.Why == failCredit && agent == "codex") {
 			continue
 		}
@@ -2262,12 +2310,6 @@ func monthNamed(w []byte) int {
 	return 0
 }
 
-// restError is the vendor's words a rest is shown with, cut short: the
-// request's details keep them whole
-func restError(status int, body []byte) string {
-	return clipRunes(strings.TrimSpace(provider.APIError(body, http.StatusText(status))), restErrorRunes)
-}
-
 const restErrorRunes = 300
 
 // restAfter sets a failed candidate aside for as long as its failure says.
@@ -2299,6 +2341,11 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// The provider is fine for smaller or fewer images (#7870, #10284);
 		// only this request exceeds its cap, so a group may try a sibling
 		// without cooling it.
+		return Rest{Why: why, Status: status, By: "off", Until: now}
+	}
+	if scopeRefused(status, body) {
+		// the key lacks this endpoint's scope and serves the others: only
+		// this request fails, and the key isn't set aside for it
 		return Rest{Why: why, Status: status, By: "off", Until: now}
 	}
 	if why == failOther && azureSuspended(c, status) {
@@ -2342,6 +2389,11 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// turn sat out a minute and more for the network's doing (Conan
 		// on Discord: six ChatGPT Team accounts "502 · failed" on EOF)
 		return Rest{Why: failUnreached, Status: status, By: "off", Until: now}
+	}
+	if loopedBack(c, status) {
+		// a remote magpie the request came back to: the way is closed
+		// for this request, not the remote (remote_loop.go)
+		return Rest{Why: why, Status: status, By: "off", Until: now}
 	}
 	if lanUnreached(c, status, body) {
 		// a Remote magpie on a network this computer isn't on now: it
@@ -2448,7 +2500,8 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	// the vendor too busy for the request: the model's moment, not the
 	// account's fault (vendorOverloaded)
 	overloaded := why == failOther && !unserved && c.model != "" && vendorOverloaded(status, body)
-	r := Rest{Why: why, Status: status, By: "cooldown", Error: restError(status, body)}
+	said := c.p.MaskError(provider.APIError(body, http.StatusText(status)))
+	r := Rest{Why: why, Status: status, By: "cooldown", Error: clipRunes(strings.TrimSpace(said), restErrorRunes)}
 	if hint := c.p.RefusalHint(status, body); hint != "" {
 		// a key at Anthropic's own API out of its organization's
 		// credit, or a ClinePass key Cline doesn't take: the key's row
@@ -2480,7 +2533,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	}
 	if why == failCredit || why == failQuota {
 		// the vendor's words, for quotaHeld to give again
-		r.said = provider.APIError(body, http.StatusText(status))
+		r.said = said
 	}
 	if modelUnserved {
 		// the vendor's words, for unservedHeld to give again
@@ -2520,11 +2573,18 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 				d = chatgptCreditRest
 			}
 			d, guessed = min(d, longestMonthly), false
-		} else if c.p.Account == nil && !remoteModelRest(c, why, header) {
-			// a key out of money: longer each time it is refused so
-			// again (creditLadder). Rested by the id the rest is kept
-			// under below; another computer's magpie rests its model
-			// for it, as before
+		} else if !remoteModelRest(c, why, header) {
+			// a key out of money, or a subscription's or plugin's account
+			// out of its credit: longer each time it is refused so again
+			// (creditLadder). Rested by the id the rest is kept under
+			// below; another computer's magpie rests its model for it, as
+			// before. An account's rest is asked again before it ends only
+			// when a reading of its windows finds it renewed or roomier
+			// (renewed, eased): a WorkBuddy account answering 429
+			// insufficient_quota 「额度已用尽」 for its credit package
+			// rested a flat half hour, was asked and refused again every
+			// half hour for good, and on each request when the rest of
+			// its group rested too (FarSignalX on X)
 			id := c.restKey()
 			if c.p.PaidBesideFree(c.model) || c.p.FreeBesidePaid(c.model) || modelLimited(c, why, body) {
 				id = c.restID()
@@ -2636,7 +2696,17 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			// again or removes it, its row saying so (disabledRest)
 			d, r.By, r.Vendor = disabledRest, "disabled", "Google"
 		}
-		r.said = provider.APIError(body, http.StatusText(status))
+		r.said = said
+		if siwcNotEligible(c.p, carriedStatus(status, body), body) {
+			// OpenAI won't let the ChatGPT account share its plan: out
+			// until the user checks it again or removes it, its row and
+			// the agent told what that means and what works instead
+			d, r.By, r.Vendor = disabledRest, "ineligible", "OpenAI"
+			if !strings.Contains(r.Error, provider.SIWCNotEligibleHint) {
+				r.Error += " — " + provider.SIWCNotEligibleHint
+			}
+			r.said += " — " + provider.SIWCNotEligibleHint
+		}
 	case failSuspended:
 		// until it answers again: asked in the background (probeable)
 		d, r.By = suspendedRest, "suspended"
@@ -2862,6 +2932,12 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			prev, had := restingUntil.note[id]
 			r.first = !had || prev.Why != failQuota && prev.Why != failCredit
 			r.askAt = now.Add(fallbackCooldown)
+			if accountCredit(c, r) {
+				// an account out of its credit says so of the account,
+				// not of a relay's moment: held till its rest ends
+				// (quotaHeld), or a reading has it asked (renewed, eased)
+				r.first, r.askAt = false, r.Until
+			}
 		}
 	}
 	confirmedUnserved := false
@@ -3468,6 +3544,20 @@ func (c candidate) full(now time.Time) time.Time {
 	return full
 }
 
+// usedUp: by its last reading a window of c's for the model is used up
+// (full), and nothing says it goes on past it. A Codex account the user
+// lets spend its credits may go on on them though its reading says none:
+// ChatGPT may say it holds them on the refusal alone (@123xtv03k on X,
+// TestCodexCreditsHeardOnTheRefusal), so it is asked in its place and
+// rests if refused. One that is used up goes behind every one with room
+// (behindOthers, spentBehind).
+func (c candidate) usedUp(now time.Time) bool {
+	if acct := c.p.Account; acct != nil && acct.UsageAgent() == "codex" && provider.CodexCredits(acct.User) {
+		return false
+	}
+	return !c.full(now).IsZero()
+}
+
 // onCredits: c is a Codex account that goes on past its allowance on its
 // credits, as its last reading says, and the user lets it spend them
 // (provider.CodexCredits): its allowance used up, the vendor spends the
@@ -3605,7 +3695,16 @@ func (c candidate) creditsBehind(now time.Time) bool {
 
 // behindOthers is cs with those on credits that go behind (creditsBehind)
 // after the others with room, and before those used up with nothing to go
-// on with (full), each in its order, and their rest keys.
+// on with (usedUp), each in its order, and the rest keys of those on
+// credits. One used up goes behind whatever the routing, with or without
+// one on credits: any window of it read used up, the week as much as the
+// five hours. Before, only Quota first's own tiers (and Until used up's)
+// put it there, and In order, In turn, by weight, Free first and Speed
+// first sent it requests in its turn while another had room
+// (gaubeebangeel on X: an Open Design account's 7 days used up, its 5
+// hours not, was still sent requests, which Open Design answers on the
+// wallet). It is never dropped: when it is the only one, or every one is
+// used up, it is still asked, its refusal resting it as before.
 func behindOthers(cs []candidate, now time.Time) ([]candidate, map[string]bool) {
 	var ahead, behind, spent []candidate
 	var keys map[string]bool
@@ -3617,13 +3716,13 @@ func behindOthers(cs []candidate, now time.Time) ([]candidate, map[string]bool) 
 				keys = map[string]bool{}
 			}
 			keys[c.rest] = true
-		case !c.full(now).IsZero():
+		case c.usedUp(now):
 			spent = append(spent, c)
 		default:
 			ahead = append(ahead, c)
 		}
 	}
-	if len(behind) == 0 {
+	if len(behind) == 0 && (len(spent) == 0 || len(ahead) == 0) {
 		return cs, nil
 	}
 	return append(append(ahead, behind...), spent...), keys

@@ -33,7 +33,7 @@ var keyModelRoutes = map[string]bool{
 	mgmtAuthFilesPattern: true, mgmtAPICallPattern: true, mgmtPattern: true,
 	"GET " + provider.RemoteCardsPath: true, "POST " + provider.RemoteRefreshPath: true,
 	"POST " + provider.RemoteCodexResetPath: true, "GET " + provider.RemoteAgentModelsPath: true, "POST " + AgentConfigPath: true,
-	"GET /v1/magpie/route": true, "GET " + StatuslinePath: true, "POST " + StatuslinePath: true,
+	"GET /v1/magpie/route": true, "GET " + provider.RemotePlanPath: true, "GET " + StatuslinePath: true, "POST " + StatuslinePath: true,
 	"GET /v1/magpie/trace": true, "GET " + routeSnapshotPath: true, "GET " + routeEventsPath: true,
 	"GET " + ChatPagePath + "/models":                     true,
 	"POST " + ChatPagePath + "/anthropic/v1/messages":     true,
@@ -48,6 +48,8 @@ var keyModelRoutes = map[string]bool{
 	"POST " + ArtifactPagePath + "{ref}/_api/tts":       true,
 	"POST " + ArtifactPagePath + "{ref}/_api/comments":  true,
 	"POST " + ArtifactPagePath + "{ref}/_api/sample":    true,
+	"POST " + ArtifactPagePath + "{ref}/_api/session":   true,
+	"POST " + ArtifactPagePath + "{ref}/_api/call":      true,
 
 	"POST /v1/chat/completions": true, "POST /chat/completions": true,
 	"POST /v1/responses": true, "POST /responses": true, "GET /v1/responses": true, "GET /responses": true,

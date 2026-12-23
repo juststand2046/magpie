@@ -326,8 +326,10 @@ type StateMore struct {
 	// Cline: the messages file its counts were read from
 	Cline *clineCarry `json:"cline,omitempty"`
 	// WorkBuddy: the time of the reply Msg counted, to take back its
-	// share in peak hours with it (useAt)
-	MsgAt time.Time `json:"msg_at,omitzero"`
+	// share in peak hours with it (useAt), and the last messageId already
+	// counted as a Reply across lines and incremental reads (#10987)
+	MsgAt    time.Time `json:"msg_at,omitzero"`
+	ReplyMsg string    `json:"reply_msg,omitempty"`
 	// Antigravity: the response ids and usage that other databases may copy.
 	AntigravityCalls []agAppUsage `json:"antigravity_calls,omitempty"`
 }
@@ -447,7 +449,7 @@ func (m *StateMore) zero() bool {
 		len(m.Convs) == 0 && len(m.ResponseIDs) == 0 && len(m.SeedConvs) == 0 && len(m.TurnConvs) == 0 &&
 		m.Root == "" && m.Leaf == "" && len(m.Compacts) == 0 && m.Since.IsZero() &&
 		m.Grok == nil && m.Droid == nil && m.Kimi == nil && m.Agy == nil && m.Dsh == nil && m.Cline == nil && m.MsgAt.IsZero() &&
-		len(m.AntigravityCalls) == 0
+		m.ReplyMsg == "" && len(m.AntigravityCalls) == 0
 }
 
 // day is one local date's share of a file: tokens by model, and the time
@@ -1661,7 +1663,7 @@ var (
 )
 
 // CachePath is where the parses are kept between runs.
-func CachePath() string { return filepath.Join(filepath.Dir(catalog.CachePath()), "sessions.json") }
+func CachePath() string { return appdir.Join(filepath.Dir(catalog.CachePath()), "sessions.json") }
 
 // cacheVersion changes when a parse would come out differently, so the
 // parses kept by an older magpie are read again.
@@ -1741,11 +1743,13 @@ func readsVersion(v int) bool { return v == cacheVersion || v == cacheBeforePeak
 // workbuddy 1, workbuddy-ai 1, codebuddy 1: a session's first prompt is
 // its <user_query> when WorkBuddy wrote it in one block with its context
 // (wbTyped).
+// workbuddy 2, workbuddy-ai 2, codebuddy 2: Prompts, Replies (deduped by
+// providerData.messageId), tool calls and Skills (#10987).
 // claude 1: a fork subagent's copy of its parent's reply (ForkHead).
 // dim 1: the id the gateway keys its requests by, from its first prompt
 // (Convs, DimConv).
 // antigravity 4: the calls named by a response id, for listing-wide de-duplication.
-var parseVersions = map[string]int{"codex": 3, "zcode": 1, "dsh": 3, "antigravity": 4, "agy": 2, "pi": 1, "raft": 1, "cindy": 1, "workbuddy": 1, "workbuddy-ai": 1, "codebuddy": 1, "claude": 1, "dim": 1}
+var parseVersions = map[string]int{"codex": 3, "zcode": 1, "dsh": 3, "antigravity": 4, "agy": 2, "pi": 1, "raft": 1, "cindy": 1, "workbuddy": 2, "workbuddy-ai": 2, "codebuddy": 2, "claude": 1, "dim": 1}
 
 type cacheFile struct {
 	Version int    `json:"version"`
@@ -2371,6 +2375,7 @@ func listing(limit, made int) ([]Session, int, bool) {
 		return slices.Clone(out), keptList.made, false
 	}
 	price, titles = keepListing(files, limit, price, titles)
+	orca := orcaTitleOf()
 	files = antigravityUsage(files)
 	groups := byKey(files, nil)
 	latest := make(map[string]time.Time, len(groups))
@@ -2408,7 +2413,7 @@ func listing(limit, made int) ([]Session, int, bool) {
 		if copies[k] != "" {
 			continue
 		}
-		if s, ok := assemble(groups[k], price, titles); ok {
+		if s, ok := assemble(groups[k], price, titles, orca); ok {
 			s.Copies = copyIDs[k]
 			setBranch(&s, branches[k], groups)
 			setSessionCodexIdentity(&s, identities)
@@ -2427,11 +2432,18 @@ func listing(limit, made int) ([]Session, int, bool) {
 // sortSessionFiles puts a session's own file first; for Codex the earliest
 // segment.
 func sortSessionFiles(fs []file) {
-	sort.SliceStable(fs, func(i, j int) bool {
-		if fs[i].main != fs[j].main {
-			return fs[i].main
+	// most sessions are one file, and each is sorted twice as it is listed
+	if len(fs) < 2 {
+		return
+	}
+	slices.SortStableFunc(fs, func(a, b file) int {
+		if a.main != b.main {
+			if a.main {
+				return -1
+			}
+			return 1
 		}
-		return filepath.Base(fs[i].path) < filepath.Base(fs[j].path)
+		return strings.Compare(filepath.Base(a.path), filepath.Base(b.path))
 	})
 }
 
@@ -2469,8 +2481,8 @@ func subIDs(fs []file, id string) []string {
 }
 
 // assemble puts a session together from its files' parses.
-func assemble(fs []file, price func(string) *catalog.Price, codexTitle func(string) string) (Session, bool) {
-	s, ok := assembleListed(fs, price, codexTitle)
+func assemble(fs []file, price func(string) *catalog.Price, codexTitle func(string) string, orca func(agent, id string) orcaName) (Session, bool) {
+	s, ok := assembleListed(fs, price, codexTitle, orca)
 	if !ok {
 		return s, false
 	}
@@ -2489,7 +2501,7 @@ func assemble(fs []file, price func(string) *catalog.Price, codexTitle func(stri
 // agent, id, title and usage. The stats ask it of every session on each
 // poll, and building every session's subagents there read each Claude Code
 // subagent's file again (3.5 GB of a live magpie's 6.3 GB of scans).
-func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle func(string) string) (Session, bool) {
+func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle func(string) string, orca func(agent, id string) orcaName) (Session, bool) {
 	sortSessionFiles(fs)
 	s := Session{Agent: fs[0].agent, Path: fs[0].path, Models: []Model{}, WSL: fs[0].m().wsl}
 	for _, f := range fs {
@@ -2577,7 +2589,7 @@ func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle fun
 		custom = cmp.Or(DesktopTitles([]string{s.ID})[s.ID], custom)
 	}
 	if s.WSL == "" && orcaAgentBit(s.Agent) != 0 {
-		custom = orcaTitle(s.Agent, s.ID).over(custom)
+		custom = orca(s.Agent, s.ID).over(custom)
 	}
 	s.Title = cmp.Or(custom, named, s.Title, first)
 	// in the models' order: summed in the map's, the cost came out a last
@@ -3626,9 +3638,9 @@ func Titles(keys []string) map[string]string {
 	titleFiles := append(append([]file(nil), fs...), parents...)
 	taskTitles := codexSubagentTaskTitles(titleFiles)
 	identities := codexIdentitySnapshot(fs)
-	price, titles := pricer(), codexTitleOf()
+	price, titles, orca := pricer(), codexTitleOf(), orcaTitleOf()
 	for k, g := range groups {
-		if s, ok := assembleListed(g, price, titles); ok {
+		if s, ok := assembleListed(g, price, titles, orca); ok {
 			setSessionCodexIdentity(&s, identities)
 			setSessionCodexTaskTitle(&s, taskTitles)
 			if s.Title == "" {
@@ -3715,7 +3727,7 @@ func get(key string) (s Session, ok, found bool) {
 	} else {
 		refresh(fs, files)
 	}
-	s, ok = assemble(fs, pricer(), codexTitleOf())
+	s, ok = assemble(fs, pricer(), codexTitleOf(), orcaTitle)
 	setSessionCodexIdentity(&s, identities)
 	setSessionCodexTaskTitle(&s, taskTitles)
 	if parserFor(fs[0].agent).claude {

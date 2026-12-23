@@ -266,7 +266,8 @@ var presets = []PresetDef{
 	// Experimental, is left to be typed in); and Anthropic's Claude
 	// (VertexClaude) on its Messages API there, the current ones under the
 	// ids Claude Code asks Vertex AI for (an older one, claude-…@date, is
-	// typed in). It has no list to ask that says which models a location
+	// typed in; a newer one comes from the catalog, vertexNewClaude). It
+	// has no list to ask that says which models a location
 	// serves, so they are given: these, every one global serves;
 	// vertexModels has the others'. Its Priority PayGo and Flex PayGo are
 	// asked for with the two headers.
@@ -900,6 +901,15 @@ var presets = []PresetDef{
 	{ID: "aigocode", Name: "AIGoCode", Icon: "aigocode", Kind: KindRelay,
 		Chat: "https://api.aigocode.dev/v1", Responses: "https://api.aigocode.dev/v1", Anthropic: "https://api.aigocode.dev",
 		Website: "https://www.aigocode.net/invite/MAGPIE?utm_source=magpie&utm_medium=app", KeysURL: "https://www.aigocode.net/dashboard/keys"},
+	// a new-api relay, also called PackyCode (the owner's ask, 12-22): one
+	// root for every protocol, docs.packyapi.ai's Global Endpoint, Chat
+	// and Responses at /v1 (its Codex page sets wire_api responses) and
+	// Messages at the root (its Claude Code page). The API host answers no
+	// balance query; www.packyapi.ai, its console, does (relayPanels).
+	// Keys are made under 令牌管理, each for one group.
+	{ID: "packyapi", Name: "PackyAPI", Icon: "packyapi", Kind: KindRelay,
+		Chat: "https://cf.api.fan/v1", Responses: "https://cf.api.fan/v1", Anthropic: "https://cf.api.fan",
+		Website: "https://www.packyapi.net/register?aff=VU4a", KeysURL: "https://www.packyapi.ai/console/token"},
 
 	// Jev answers no conversation: it decides which of a routing group's
 	// models takes a turn, and how hard it thinks
@@ -1020,6 +1030,22 @@ var presets = []PresetDef{
 	{ID: StrataPreset, Name: "Strata", Icon: "strata", Kind: KindLocal, NoKey: true,
 		Chat: "http://localhost:8080/v1", Responses: "http://localhost:8080/v1", Anthropic: "http://localhost:8080",
 		Note: "local server, port 8080 by default", Website: "https://github.com/Niko1221/Strata"},
+	// Magnitude (github.com/magnitudedev/magnitude, Apache-2.0), a local
+	// engine that tunes itself to the machine: the desktop app or
+	// `magnitude serve` listens on port 10100 (docs/api/overview.mdx),
+	// Chat at /inference/v1 and Anthropic Messages under
+	// /inference/anthropic (/v1/messages and its count_tokens), no key on
+	// this computer and the network key from another
+	// (docs/api/network-access.mdx). Its /inference/v1/responses is left
+	// out: a tool that isn't a function (Codex's custom apply_patch) is
+	// kept for the reply's shape only and never offered to the model
+	// (inference/engine/serving/src/responses.rs, ResponseTool::Other), so
+	// Codex goes through magpie's Chat translation, as with llama.cpp.
+	// /inference/v1/models gives each model's window as context_length
+	// (inference/service/api/src/lib.rs, OpenAiModel).
+	{ID: MagnitudePreset, Name: "Magnitude", Icon: "magnitude", Kind: KindLocal, NoKey: true,
+		Chat: "http://localhost:10100/inference/v1", Anthropic: "http://localhost:10100/inference/anthropic",
+		Note: "local server, port 10100 by default", Website: "https://github.com/magnitudedev/magnitude"},
 
 	// another computer's magpie, shared on its network (remote_magpie.go):
 	// its providers, routing groups and usage stay there, each request
